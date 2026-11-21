@@ -90,7 +90,7 @@
       COLUMNS="$cols" ${lib.getExe agyStatusline} --banner || true
     fi
     if [ "$use_bili" = true ]; then
-      exec env BILI_AGY_WRAPPED=1 ${lib.getExe sharedTools.bili} antigravity -- "$@"
+      exec env BILI_AGY_WRAPPED=1 BILI_QUIET=1 ${lib.getExe sharedTools.bili} antigravity -- "$@"
     fi
     exec ${lib.getExe antigravity} --settings ${settings} "$@"
   '';

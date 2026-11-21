@@ -134,3 +134,24 @@ for rel, loop_var in [
         f'model.batchCallSig={loop_var}[googleBatchThoughtSignature]}}',
     )
     target.write_text(text)
+
+# Allow callers like the agy launcher to silence bili's two informational
+# startup lines on stderr without suppressing actual errors or warnings.
+bili_index = bili_root / "dist/index.js"
+bili_startup_log_old = (
+    'console.error(`bili: started proxy at ${handle2.origin} '
+    '(MITM domains: ${domains.length?domains.join(", "):"defaults"})`'
+    '+(base!=="kimi"&&base!=="mcode"&&base!=="aider"&&routes.httpRewrites.length>0'
+    '?` (HTTP /bili/ rewrites: ${routes.httpRewrites.length})`:"")'
+    '+(routes.httpsRewrites.length>0?` (HTTPS cert rewrites: ${routes.httpsRewrites.length})`:"")'
+    '+(routes.httpEnvRoutes.length>0?` (HTTP proxy-env routes: ${routes.httpEnvRoutes.length})`:"")'
+    '+(params.client==="pi-test"?" (no extensions)":""));'
+    'if(handle2.logPath){console.error(`bili: proxy log: ${handle2.logPath}`)}'
+)
+bili_index.write_text(
+    replace_once(
+        bili_index.read_text(),
+        bili_startup_log_old,
+        f"if(!process.env.BILI_QUIET){{{bili_startup_log_old}}}",
+    )
+)
