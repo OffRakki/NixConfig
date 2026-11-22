@@ -7,6 +7,11 @@ description: Manage Lucky's personal finance Google Spreadsheet ("gastos"), Fire
 
 Use this skill alongside `firefly`, `gdrive`, and `gsheets` whenever working on Lucky's personal finance spreadsheet, syncing transactions/subscriptions between Firefly III and Google Sheets, or updating budget tracking and layout.
 
+## Source of Truth & Sync Priority
+
+- **Primary source of truth:** The `gastos` Google Spreadsheet is the **source of truth** and the primary focus to maintain, keep accurate, and keep working cleanly.
+- **Bidirectional accuracy:** Both **Firefly III** and the **`gastos` spreadsheet** must stay in sync with accurate data across transactions, recurring subscriptions, 3-bucket budgets, `Parcelado` tags, real-world account balances, and open credit card bills. When they diverge, reconcile Firefly III to match the spreadsheet (unless Lucky specifies otherwise).
+
 ## Privacy & Discovery
 
 - **Never hardcode** the spreadsheet ID, personal balances, real monetary caps, account numbers, or private bill details in NixConfig or skills.
@@ -76,11 +81,15 @@ All monthly summaries on `Resumo` split `Tipo = "Saída"` transactions in `Lanç
 
 ## Sync & Reconciliation Rules
 
-- **Dual-write**: When logging new expenses or deleting mistakes, update both Firefly III and `Lançamentos` (and `Assinaturas` + Firefly recurrence/bill for subscriptions).
-- **Firefly recurrences**: `POST /api/v1/recurrences` requires `destination_id` (not just `destination_name`) and `transactions[0].bill_id` to link to a bill.
-- **Month spending vs open card bills**: Expect a gap between `Gasto no Mês` and open credit card statements due to billing-cycle overlap (prior-month charges on the current statement) and payment-method mix (PIX/debit vs credit card).
+- **Dual-write:** When logging new expenses, updating balances/bills, changing caps, or deleting mistakes, update both the `gastos` spreadsheet (source of truth) and Firefly III so both stay accurate and aligned.
+- **3-bucket alignment in Firefly III:** Assign every withdrawal to its matching 3-bucket budget (`Gastos Fixos (Assinaturas)`, `Gastos Parcelados`, or `Gastos a Mais (Lazer/Extras)`), tag installment rows with `Parcelado`, and point active recurrences to the fixed-costs budget.
+- **Firefly recurrences:** `POST /api/v1/recurrences` requires `destination_id` (not just `destination_name`) and `transactions[0].bill_id` to link to a bill.
+- **Month spending vs open card bills:** Expect a gap between `Gasto no Mês` and open credit card statements due to billing-cycle overlap (prior-month charges on the current statement) and payment-method mix (PIX/debit vs credit card).
 
 ## Google Sheets API & CLI Gotchas
+
+- **Inserting rows at the top of `Lançamentos` (Row 5):** Inserting a row at `startIndex: 4` (Row 5) causes Google Sheets to shift every `5:` range reference in `Lançamentos` header `ARRAYFORMULA`s (`F4`, `K4`, `L4`), `SUBTOTAL`s (`G1:H1`), and `Resumo`/`Orçamento` formulas from `5:` to `6:`, silently excluding the new Row 5. Either insert at `startIndex: 5` and swap with Row 5, or immediately re-anchor shifted `6:` references back to `5:` and verify totals.
+- **Active Basic Filter + `copyPaste`:** `copyPaste` fails with `400` when the target range contains filtered-out rows; use `repeatCell` for formatting new rows instead.
 
 - **`en_US` locale date auto-parsing**: Always prefix `YYYY-MM` and short month labels (`'01 Jan`, `'03 Mar`, `'06 Jun`, `'07 Jul`, `'11 Nov`, `'2026-11`) with `'` and format cells as `TEXT`, or `USER_ENTERED` parses them as dates and breaks `SUMIFS` against `TEXT(A5:A,"yyyy-mm")`.
 - **Conditional formatting API**: Use `NUMBER_GREATER_THAN_EQ` (not `NUMBER_GREATER_OR_EQUAL`). Delete stale rules before re-applying to avoid stacking duplicates.
