@@ -1,11 +1,11 @@
 ---
 name: finances
-description: Manage Lucky's personal finance Google Spreadsheet ("gastos"), FruteiraLab's business spreadsheet ("Finanças Fruteira"), Firefly III / Ghostfolio sync, 3-bucket budgeting, and visual spreadsheet design standards.
+description: Manage Lucky's personal finance Google Spreadsheet ("Finanças Dekki"), FruteiraLab's business spreadsheet ("Finanças Fruteira"), Firefly III / Ghostfolio sync, 3-bucket budgeting, and visual spreadsheet design standards.
 ---
 
-# Finances (`gastos`, `Finanças Fruteira`, Firefly III & Ghostfolio)
+# Finances (`Finanças Dekki`, `Finanças Fruteira`, Firefly III & Ghostfolio)
 
-Use this skill alongside `firefly`, `gdrive`, and `gsheets` whenever working on Lucky's personal finance spreadsheet (`gastos`), FruteiraLab's 3D-printing business spreadsheet (`Finanças Fruteira`), syncing transactions/investments across Firefly III and Ghostfolio, or designing new finance spreadsheets.
+Use this skill alongside `firefly`, `gdrive`, and `gsheets` whenever working on Lucky's personal finance spreadsheet (`Finanças Dekki`), FruteiraLab's 3D-printing business spreadsheet (`Finanças Fruteira`), syncing transactions/investments across Firefly III and Ghostfolio, or designing new finance spreadsheets.
 
 ## Spreadsheet Scope & Separation
 
@@ -13,19 +13,19 @@ Each spreadsheet has its own distinct scope, naming conventions, and boundaries 
 
 | Spreadsheet | Scope | Discovery Query (`gdrive files search --query "..."`) | Sync Targets |
 | --- | --- | --- | --- |
-| **`gastos`** | Personal finances (`Lucky`) | `name = 'gastos' and mimeType = 'application/vnd.google-apps.spreadsheet' and trashed = false` | Firefly III + Ghostfolio + Divine Codex |
+| **`Finanças Dekki`** | Personal finances (`Lucky`) | `name = 'Finanças Dekki' and mimeType = 'application/vnd.google-apps.spreadsheet' and trashed = false` | Firefly III + Ghostfolio + Divine Codex |
 | **`Finanças Fruteira`** | FruteiraLab 3D-printing business (`Fernando` & `Vick`) | `name = 'Finanças Fruteira' and mimeType = 'application/vnd.google-apps.spreadsheet' and trashed = false` | Standalone business ledger + Divine Codex (do **not** sync to personal Firefly III unless explicitly requested) |
 
 ## Source of Truth & Sync Priority
 
-- **Primary source of truth:** Each Google Spreadsheet (`gastos` for personal, `Finanças Fruteira` for FruteiraLab) is the **source of truth** for its domain.
-- **Bidirectional accuracy (personal):** Both **Firefly III** and the **`gastos` spreadsheet** must stay in sync with accurate data across transactions, recurring subscriptions, 3-bucket budgets, `Parcelado` tags, real-world account balances, and open credit card bills. When they diverge, reconcile Firefly III to match `gastos` (unless Lucky specifies otherwise).
+- **Primary source of truth:** Each Google Spreadsheet (`Finanças Dekki` for personal, `Finanças Fruteira` for FruteiraLab) is the **source of truth** for its domain.
+- **Bidirectional accuracy (personal):** Both **Firefly III** and the **`Finanças Dekki` spreadsheet** must stay in sync with accurate data across transactions, recurring subscriptions, 3-bucket budgets, `Parcelado` tags, real-world account balances, and open credit card bills. When they diverge, reconcile Firefly III to match `Finanças Dekki` (unless Lucky specifies otherwise).
 
 ## Privacy & Discovery
 
 - **Never hardcode** spreadsheet IDs, personal balances, real monetary caps, account numbers, buyer usernames/order IDs, or private bill details in NixConfig or skills.
 - Always resolve spreadsheet IDs dynamically at runtime via `gdrive` using the queries above, then read/write via `gsheets` (`gsheets readonly read`, `gsheets mutate batch`, `gsheets mutate raw-batch`).
-- Keep Firefly III and `gastos` in sync whenever adding, editing, or deleting personal transactions or recurring subscriptions (load `firefly` for Firefly III API details).
+- Keep Firefly III and `Finanças Dekki` in sync whenever adding, editing, or deleting personal transactions or recurring subscriptions (load `firefly` for Firefly III API details).
 
 ## Spreadsheet Design & Visual Symmetry Guide
 
@@ -51,7 +51,7 @@ Follow these standards whenever creating, extending, or polishing any finance sp
 - **Frozen Controls Above Filters:** Freeze title/control/header rows (`frozenRowCount`) above data tables, and keep any filter toolbars or summary bars **above** the `BasicFilter` range so filtering never hides controls.
 - **Verify Every Build Visually via Read-Back:** After every structural or formula batch, read back evaluated dashboard ranges with `--value-render-option FORMATTED_VALUE` to confirm zero `#REF!`, `#ERROR!`, `#N/A`, `0`-value broken ranges, or shifted references.
 
-## Personal Spreadsheet Architecture (`gastos`)
+## Personal Spreadsheet Architecture (`Finanças Dekki`)
 
 ### `Resumo` (Dashboard)
 
@@ -127,9 +127,9 @@ Dedicated Portuguese business spreadsheet for **FruteiraLab** (3D-printing ventu
   - 1 row per spool (`Data Compra`, `Material`, `Cor`, `Marca / Loja`, `SKU`, `Peso Inicial (g)`, `Custo (R$)`, `Status` dropdown `Lacrado`/`Em uso`/`Acabou`, `Observações`).
   - When counting active spools in `Resumo`, always guard against blank rows with `COUNTIFS(Filamentos!B5:B200,"<>",Filamentos!H5:H200,"<>Acabou")`.
 
-## Personal Transaction Categorization Rules (`gastos` & Firefly III)
+## Personal Transaction Categorization Rules (`Finanças Dekki` & Firefly III)
 
-Apply these rules consistently whenever logging or reconciling transactions across `gastos` and Firefly III:
+Apply these rules consistently whenever logging or reconciling transactions across `Finanças Dekki` and Firefly III:
 
 ### 1. Transaction Type (`Tipo` / Destination Tab)
 
@@ -171,7 +171,7 @@ All monthly summaries on `Resumo` split `Tipo = "Saída"` rows in `Lançamentos`
 
 ## Sync & Reconciliation Rules
 
-- **Dual-write:** When logging new expenses, updating balances/bills, changing caps, or deleting mistakes, update both the `gastos` spreadsheet (source of truth) and Firefly III so both stay accurate and aligned.
+- **Dual-write:** When logging new expenses, updating balances/bills, changing caps, or deleting mistakes, update both the `Finanças Dekki` spreadsheet (source of truth) and Firefly III so both stay accurate and aligned.
 - **Divine Codex tracking (Obsidian):** Keep durable finance context, payment plans, Lumis shared-equipment splits/reimbursements, architectural changes, and session summaries tracked in Ciel's Obsidian vault under `Maps/Personal_Finances_Map.md` (load `ciel-brain` before reading/writing; use `_` in filenames, zero spaces, and keep indexes linked).
 - **3-bucket alignment in Firefly III:** Assign every withdrawal to its matching 3-bucket budget (`Gastos Fixos (Assinaturas)`, `Gastos Parcelados`, or `Gastos a Mais (Lazer/Extras)`), tag installment rows with `Parcelado`, and point active recurrences to the fixed-costs budget.
 - **Firefly recurrences:** `POST /api/v1/recurrences` requires `destination_id` (not just `destination_name`) and `transactions[0].bill_id` to link to a bill.
@@ -182,7 +182,7 @@ All monthly summaries on `Resumo` split `Tipo = "Saída"` rows in `Lançamentos`
 - **Endpoint:** `http://localhost:3333` (REST API `/api/v1/`, built-in MCP `/mcp`).
 - **Auth:** Exchange `/run/secrets/ghostfolioSecurityToken` (`sops.secrets.ghostfolioSecurityToken`, owner `rakki`) via `POST http://localhost:3333/api/v1/auth/anonymous` with `{"accessToken": "<token>"}` to get a short-lived `authToken` JWT, then send `Authorization: Bearer <authToken>`.
 - **Brazilian market tickers:** B3 stocks, FIIs, and ETFs resolve through Yahoo Finance with the `.SA` suffix (`GET /api/v1/symbol/lookup?query=<TICKER>`). Fixed-income holdings without public quotes use manual/custom assets.
-- **Sync discipline:** Keep investment balances and positions aligned with the `gastos` spreadsheet (source of truth).
+- **Sync discipline:** Keep investment balances and positions aligned with the `Finanças Dekki` spreadsheet (source of truth).
 
 ## Google Sheets API & CLI Gotchas
 
