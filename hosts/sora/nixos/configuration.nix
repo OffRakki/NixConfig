@@ -27,6 +27,7 @@
     ./tailscale.nix
     ./sunshine.nix
     ./firefly.nix
+    ./ghostfolio.nix
     ./mcServers.nix
     ./ASF.nix
   ];
