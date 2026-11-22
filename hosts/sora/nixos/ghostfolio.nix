@@ -70,7 +70,7 @@
       REDIS_PORT = "6380";
       ENABLE_FEATURE_MCP = "true";
       ENABLE_FEATURE_STATISTICS = "true";
-      TZ = "America/Sao_Paulo";
+      TZ = "UTC";
     };
 
     serviceConfig = {
