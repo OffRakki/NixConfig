@@ -114,6 +114,12 @@ All monthly summaries on `Resumo` split `Tipo = "Saída"` rows in `Lançamentos`
 2. **Gastos Fixos (Assinaturas)**: Not an installment (`Parcelado = "Não"`) AND recurring subscription/fixed plan (`Assinatura <> ""`) → fill the `Assinatura` column and assign to the fixed-costs budget in Firefly III.
 3. **Gastos a Mais (Avulsos / Lazer e Extras)**: Not an installment (`Parcelado = "Não"`) AND one-off/variable (`Assinatura = ""`) → leave `Assinatura` blank and assign to the extra/leisure budget in Firefly III.
 
+### 4. Default Payment Method (Credit Card)
+
+- **Default to Credit Card (`Cartão Lucky`):** Unless Lucky explicitly specifies PIX, debit, cash, or `Cartão Deby`, assume new expenses were paid on credit on **`Cartão Lucky`**.
+- Whenever logging a credit card expense (or the current month's `1/N` installment), automatically increment the corresponding open card bill in **both** `Resumo` (`FATURAS EM ABERTO`) and the matching `ccAsset` account in Firefly III.
+- PIX/debit purchases are rare — Lucky will explicitly mention when a purchase is PIX/debit (in which case deduct from the bank account instead of bumping the credit card bill).
+
 ## Sync & Reconciliation Rules
 
 - **Dual-write:** When logging new expenses, updating balances/bills, changing caps, or deleting mistakes, update both the `gastos` spreadsheet (source of truth) and Firefly III so both stay accurate and aligned.
