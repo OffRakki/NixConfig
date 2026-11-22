@@ -96,6 +96,15 @@
   '';
 
   seedRemoteControlToken = pkgs.writeShellScript "agy-seed-remote-control-token" ''
+    # Wait for the login keyring to unlock (e.g. after greetd autologin) before
+    # touching agy; exit 75 retries via RestartSec without tripping
+    # RestartPreventExitStatus=3 or agy's 1h keyring-timeout lockout.
+    locked=$(${pkgs.systemd}/bin/busctl --user get-property \
+      org.freedesktop.secrets \
+      /org/freedesktop/secrets/aliases/default \
+      org.freedesktop.Secret.Collection Locked 2>/dev/null || true)
+    [ "$locked" = "b false" ] || exit 75
+
     token_file="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
     if [ ! -s "$token_file" ]; then
       # Interactive agy removes the file token after refreshing via keyring;
