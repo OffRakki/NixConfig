@@ -123,6 +123,7 @@ All monthly summaries on `Resumo` split `Tipo = "Saída"` rows in `Lançamentos`
 ## Sync & Reconciliation Rules
 
 - **Dual-write:** When logging new expenses, updating balances/bills, changing caps, or deleting mistakes, update both the `gastos` spreadsheet (source of truth) and Firefly III so both stay accurate and aligned.
+- **Divine Codex tracking (Obsidian):** Keep durable finance context, payment plans, Lumis shared-equipment splits/reimbursements, architectural changes, and session summaries tracked in Ciel's Obsidian vault under `Maps/Personal_Finances_Map.md` (load `ciel-brain` before reading/writing; use `_` in filenames, zero spaces, and keep indexes linked).
 - **3-bucket alignment in Firefly III:** Assign every withdrawal to its matching 3-bucket budget (`Gastos Fixos (Assinaturas)`, `Gastos Parcelados`, or `Gastos a Mais (Lazer/Extras)`), tag installment rows with `Parcelado`, and point active recurrences to the fixed-costs budget.
 - **Firefly recurrences:** `POST /api/v1/recurrences` requires `destination_id` (not just `destination_name`) and `transactions[0].bill_id` to link to a bill.
 - **Month spending vs open card bills:** Expect a gap between `Gasto no Mês` and open credit card statements due to billing-cycle overlap (prior-month charges on the current statement) and payment-method mix (PIX/debit vs credit card).
@@ -136,7 +137,8 @@ All monthly summaries on `Resumo` split `Tipo = "Saída"` rows in `Lançamentos`
 
 ## Google Sheets API & CLI Gotchas
 
-- **Inserting rows at the top of `Lançamentos` (Row 5):** Inserting a row at `startIndex: 4` (Row 5) causes Google Sheets to shift every `5:` range reference in `Lançamentos` header `ARRAYFORMULA`s (`F4`, `K4`, `L4`), `SUBTOTAL`s (`G1:H1`), and `Resumo`/`Orçamento` formulas from `5:` to `6:`, silently excluding the new Row 5. Either insert at `startIndex: 5` and swap with Row 5, or immediately re-anchor shifted `6:` references back to `5:` and verify totals.
+- **Inserting rows at the top of `Lançamentos` (Row 5):** Inserting a row at `startIndex: 4` (Row 5) causes Google Sheets to shift every `5:` range reference in `Lançamentos` header `ARRAYFORMULA`s (`F4`, `K4`, `L4`), `SUBTOTAL`s (`G1:H1`), and `Resumo`/`Orçamento` formulas from `5:` to `6:`, silently excluding the new Row 5. Prefer appending at the bottom of `Lançamentos` (zero formula shifts), or immediately re-anchor shifted `6:` references back to `5:` and verify totals.
+- **Native Sheets date serials in `raw-batch` `updateCells`:** Writing dates as `stringValue` (`"2026-11-22"`) breaks `TODAY()` comparisons in `Lançamentos!F4` (`Status` treats any text string as `> TODAY()`, marking realized rows `Futuro`). Always write dates as Sheets serial numbers `(date - 1899-12-30).days` with `numberFormat` `DATE` (`yyyy-mm-dd`).
 - **Active Basic Filter + `copyPaste`:** `copyPaste` fails with `400` when the target range contains filtered-out rows; use `repeatCell` for formatting new rows instead.
 
 - **`en_US` locale date auto-parsing**: Always prefix `YYYY-MM` and short month labels (`'01 Jan`, `'03 Mar`, `'06 Jun`, `'07 Jul`, `'11 Nov`, `'2026-11`) with `'` and format cells as `TEXT`, or `USER_ENTERED` parses them as dates and breaks `SUMIFS` against `TEXT(A5:A,"yyyy-mm")`.
