@@ -86,6 +86,13 @@ All monthly summaries on `Resumo` split `Tipo = "Saída"` transactions in `Lanç
 - **Firefly recurrences:** `POST /api/v1/recurrences` requires `destination_id` (not just `destination_name`) and `transactions[0].bill_id` to link to a bill.
 - **Month spending vs open card bills:** Expect a gap between `Gasto no Mês` and open credit card statements due to billing-cycle overlap (prior-month charges on the current statement) and payment-method mix (PIX/debit vs credit card).
 
+## Ghostfolio (Investments Tracker)
+
+- **Endpoint:** `http://localhost:3333` (REST API `/api/v1/`, built-in MCP `/mcp`).
+- **Auth:** Exchange `/run/secrets/ghostfolioSecurityToken` (`sops.secrets.ghostfolioSecurityToken`, owner `rakki`) via `POST http://localhost:3333/api/v1/auth/anonymous` with `{"accessToken": "<token>"}` to get a short-lived `authToken` JWT, then send `Authorization: Bearer <authToken>`.
+- **Brazilian market tickers:** B3 stocks, FIIs, and ETFs resolve through Yahoo Finance with the `.SA` suffix (`GET /api/v1/symbol/lookup?query=<TICKER>`). Fixed-income holdings without public quotes use manual/custom assets.
+- **Sync discipline:** Keep investment balances and positions aligned with the `gastos` spreadsheet (source of truth).
+
 ## Google Sheets API & CLI Gotchas
 
 - **Inserting rows at the top of `Lançamentos` (Row 5):** Inserting a row at `startIndex: 4` (Row 5) causes Google Sheets to shift every `5:` range reference in `Lançamentos` header `ARRAYFORMULA`s (`F4`, `K4`, `L4`), `SUBTOTAL`s (`G1:H1`), and `Resumo`/`Orçamento` formulas from `5:` to `6:`, silently excluding the new Row 5. Either insert at `startIndex: 5` and swap with Row 5, or immediately re-anchor shifted `6:` references back to `5:` and verify totals.

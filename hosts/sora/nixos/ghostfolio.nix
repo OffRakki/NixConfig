@@ -34,6 +34,10 @@
     owner = "ghostfolio";
   };
 
+  sops.secrets.ghostfolioSecurityToken = {
+    owner = "rakki";
+  };
+
   sops.templates."ghostfolio.env" = {
     owner = "ghostfolio";
     group = "ghostfolio";
