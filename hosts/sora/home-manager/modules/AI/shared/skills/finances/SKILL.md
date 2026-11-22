@@ -34,7 +34,8 @@ Design rules: **visual, clean, scannable, no charts** (prefer KPI cards, color-c
   - `B2`: editable `Mês em foco` (`YYYY-MM` text) — drives all monthly metrics across the dashboard.
   - 4 KPI cards: `Patrimônio Líquido`, `Gasto no Mês`, `Restante da Meta`, `Assinaturas / Mês`.
 - **`PATRIMÔNIO & CONTAS` (`A8:E18`) & `FATURAS EM ABERTO` / `MÊS EM FOCO` (`G8:K11`)**:
-  - Editable real-world account/investment balances (`B9:B15`) and open credit card bills (`H9:H10`) highlighted in soft blue.
+  - Editable real-world cash balances (`B9:B12`, bank accounts + cofrinhos) and open credit card bills (`H9:H10`) highlighted in soft blue.
+  - Investment rows (`B13:B15`), their `Detalhes` (`E13:E16`), and `Total Investido (RF + RV)` (`H16:K16`) link dynamically to the `Investimentos` tab via `SUMIFS` / direct formulas (never overwrite with hardcoded values).
   - Auto-computed Gross Assets (`B16`), Open Bills (`B17`), Net Worth (`B18`), and monthly cashflow (`K9:K11`).
 - **`LIQUIDEZ & COMPROMISSOS` (`G13:K20`)**:
   - Liquidity breakdown (`Contas + Cofrinhos`, `Saldo Livre pós-Faturas`, `Total Investido`)
@@ -66,18 +67,52 @@ Design rules: **visual, clean, scannable, no charts** (prefer KPI cards, color-c
 
 - Monthly cap and category overview referenced by `Resumo`.
 
+### `Investimentos` (Portfolio — Ghostfolio Parity)
+
+- Mirrors Ghostfolio holdings and trade history (`HISTÓRICO DE ORDENS` in `A23:H100`).
+- `POSIÇÕES ATUAIS` (`A10:K16`) rolls up quantities and cost basis via `SUMIF` from the orders table, computes live B3 prices via `=IFERROR(GOOGLEFINANCE("BVMF:"&ticker,"price"), <fallback>)`, and highlights manual fixed-income values (`G10`) and estimated CDB IR (`B18`) in soft blue.
+- Feeds `Resumo!B13:B15`, `E13:E16`, and `H16:K16` automatically.
+
 ### `VR` Tab — Strict Read-Only Values Rule
 
 - **Never modify values, formulas, or table data on the `VR` tab** unless Lucky explicitly asks to change its data.
 - Visual/formatting-only updates are allowed when requested.
 
-## 3-Bucket Spending Classification
+## Transaction Categorization Rules
 
-All monthly summaries on `Resumo` split `Tipo = "Saída"` transactions in `Lançamentos` into three mutually exclusive buckets that sum exactly to `Gasto no Mês`:
+Apply these rules consistently whenever logging or reconciling transactions across `gastos` and Firefly III:
 
-1. **Parcelados**: `Parcelado = "Sim"` (installments, typically `N/M` descriptions or explicitly flagged).
-2. **Gastos Fixos (Assinaturas)**: `Parcelado <> "Sim"` AND `Assinatura <> ""`.
-3. **Gastos a Mais (Avulsos / Lazer e Extras)**: `Parcelado <> "Sim"` AND `Assinatura = ""`.
+### 1. Transaction Type (`Tipo` / Destination Tab)
+
+- **`Saída` (Firefly `withdrawal`)** → Log in `Lançamentos`. Any real expense leaving Lucky's accounts (purchases, bills, subscriptions, installments, gifts, fees).
+- **`Entrada` (Firefly `deposit`)** → Log in `Lançamentos`. Income, reimbursements, refunds, cashbacks, or dividends credited to cash accounts.
+- **Internal Transfers (own accounts / cofrinhos / paying a credit card bill)** → Do **not** log as `Saída` in `Lançamentos` (avoids double-counting spending). In Firefly III, record as a `transfer` between asset/`ccAsset` accounts.
+- **Investment Trades & Contributions (stocks, ETFs, FIIs, CDBs)** → Log in **`Investimentos` (`HISTÓRICO DE ORDENS`)** and **Ghostfolio** (not as a `Saída` expense in `Lançamentos`).
+
+### 2. Expense Category (`Categoria` — Exact Spelling Required)
+
+Always pick from the **10 existing categories** (never invent new ones without asking, and preserve exact spelling including no accent on `Saude` so `Resumo` `SUMIFS` matches):
+
+| Category | Use for |
+| --- | --- |
+| `Assinaturas` | Recurring digital, telecom, streaming, cloud, AI, and membership plans |
+| `Comida` | Meals, groceries, supermarkets, delivery (iFood), restaurants, coffee/bakery |
+| `Sobremesa` | Sweets, desserts, ice cream, açaí, candy |
+| `Carro` | Fuel, parking, tolls, maintenance, car wash, automotive fees/docs |
+| `Estudo` | Courses, books, tuition, certifications, educational materials/tools |
+| `Saude` | Pharmacy, medical/dental visits, exams, therapy, health/fitness supplies |
+| `Higiene` | Personal care, toiletries, haircut/barber, cosmetics, grooming items |
+| `Lazer` | Entertainment, outings, cinema, bars, games, hobbies, trips, events |
+| `Tech` | Electronics, hardware, peripherals, one-off software, homelab/3D printing parts |
+| `Extra` | Gifts, donations, miscellaneous or unexpected one-offs that don't fit the 9 above |
+
+### 3. 3-Bucket Spending Classification (`Parcelado`, `Assinatura`, `Orçamento`)
+
+All monthly summaries on `Resumo` split `Tipo = "Saída"` rows in `Lançamentos` into three mutually exclusive buckets that sum exactly to `Gasto no Mês`. Follow this decision order:
+
+1. **Parcelados** (`Gastos Parcelados`): Installment purchase (`N/M` in description or explicitly split across months) → set `Parcelado = "Sim"`, tag `Parcelado` in Firefly III, and log each monthly installment `1/N..N/N` on its billing month so `Status` (`Realizado`/`Futuro`) and `Parcelas Futuras` stay accurate.
+2. **Gastos Fixos (Assinaturas)**: Not an installment (`Parcelado = "Não"`) AND recurring subscription/fixed plan (`Assinatura <> ""`) → fill the `Assinatura` column and assign to the fixed-costs budget in Firefly III.
+3. **Gastos a Mais (Avulsos / Lazer e Extras)**: Not an installment (`Parcelado = "Não"`) AND one-off/variable (`Assinatura = ""`) → leave `Assinatura` blank and assign to the extra/leisure budget in Firefly III.
 
 ## Sync & Reconciliation Rules
 
