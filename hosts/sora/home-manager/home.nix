@@ -34,6 +34,10 @@
     };
   };
 
+  dconf.settings."com/saivert/pwvucontrol" = {
+    beep-on-volume-changes = false;
+  };
+
   xdg = {
     userDirs = {
       enable = true;

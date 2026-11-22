@@ -282,6 +282,7 @@ in {
       audio = {
         enable_overdrive = true;
         enable_sounds = false;
+        enable_volume_sounds = false;
       };
       brightness = {
         enable_ddcutil = true;
