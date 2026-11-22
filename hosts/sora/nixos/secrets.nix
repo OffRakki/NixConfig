@@ -20,6 +20,16 @@
       owner = "rakki";
     };
 
+    secrets.gdriveClientId = {
+      owner = "rakki";
+    };
+    secrets.gdriveClientSecret = {
+      owner = "rakki";
+    };
+    secrets.gdriveToken = {
+      owner = "rakki";
+    };
+
     secrets.deepseekApiKey = {
       owner = "rakki";
     };
@@ -72,7 +82,7 @@
     };
   };
 
-  sops.templates."rclone-onedrive.conf" = {
+  sops.templates."rclone.conf" = {
     owner = "rakki";
     content = ''
       [onedrive]
@@ -80,6 +90,13 @@
       token = ${config.sops.placeholder.onedriveToken}
       drive_id = FA1D85EC1252599A
       drive_type = personal
+
+      [gdrive]
+      type = drive
+      client_id = ${config.sops.placeholder.gdriveClientId}
+      client_secret = ${config.sops.placeholder.gdriveClientSecret}
+      scope = drive
+      token = ${config.sops.placeholder.gdriveToken}
     '';
   };
 }
