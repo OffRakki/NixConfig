@@ -1,32 +1,57 @@
 ---
 name: finances
-description: Manage Lucky's personal finance Google Spreadsheet ("gastos"), Firefly III sync, 3-bucket monthly budget tracking, installment filtering, and tab layout conventions.
+description: Manage Lucky's personal finance Google Spreadsheet ("gastos"), FruteiraLab's business spreadsheet ("Finanças Fruteira"), Firefly III / Ghostfolio sync, 3-bucket budgeting, and visual spreadsheet design standards.
 ---
 
-# Personal Finances (`gastos` Spreadsheet + Firefly III)
+# Finances (`gastos`, `Finanças Fruteira`, Firefly III & Ghostfolio)
 
-Use this skill alongside `firefly`, `gdrive`, and `gsheets` whenever working on Lucky's personal finance spreadsheet, syncing transactions/subscriptions between Firefly III and Google Sheets, or updating budget tracking and layout.
+Use this skill alongside `firefly`, `gdrive`, and `gsheets` whenever working on Lucky's personal finance spreadsheet (`gastos`), FruteiraLab's 3D-printing business spreadsheet (`Finanças Fruteira`), syncing transactions/investments across Firefly III and Ghostfolio, or designing new finance spreadsheets.
+
+## Spreadsheet Scope & Separation
+
+Each spreadsheet has its own distinct scope, naming conventions, and boundaries — **never mix business and personal entries** unless Lucky explicitly asks to record a personal reimbursement or split:
+
+| Spreadsheet | Scope | Discovery Query (`gdrive files search --query "..."`) | Sync Targets |
+| --- | --- | --- | --- |
+| **`gastos`** | Personal finances (`Lucky`) | `name = 'gastos' and mimeType = 'application/vnd.google-apps.spreadsheet' and trashed = false` | Firefly III + Ghostfolio + Divine Codex |
+| **`Finanças Fruteira`** | FruteiraLab 3D-printing business (`Fernando` & `Vick`) | `name = 'Finanças Fruteira' and mimeType = 'application/vnd.google-apps.spreadsheet' and trashed = false` | Standalone business ledger + Divine Codex (do **not** sync to personal Firefly III unless explicitly requested) |
 
 ## Source of Truth & Sync Priority
 
-- **Primary source of truth:** The `gastos` Google Spreadsheet is the **source of truth** and the primary focus to maintain, keep accurate, and keep working cleanly.
-- **Bidirectional accuracy:** Both **Firefly III** and the **`gastos` spreadsheet** must stay in sync with accurate data across transactions, recurring subscriptions, 3-bucket budgets, `Parcelado` tags, real-world account balances, and open credit card bills. When they diverge, reconcile Firefly III to match the spreadsheet (unless Lucky specifies otherwise).
+- **Primary source of truth:** Each Google Spreadsheet (`gastos` for personal, `Finanças Fruteira` for FruteiraLab) is the **source of truth** for its domain.
+- **Bidirectional accuracy (personal):** Both **Firefly III** and the **`gastos` spreadsheet** must stay in sync with accurate data across transactions, recurring subscriptions, 3-bucket budgets, `Parcelado` tags, real-world account balances, and open credit card bills. When they diverge, reconcile Firefly III to match `gastos` (unless Lucky specifies otherwise).
 
 ## Privacy & Discovery
 
-- **Never hardcode** the spreadsheet ID, personal balances, real monetary caps, account numbers, or private bill details in NixConfig or skills.
-- Resolve the spreadsheet ID dynamically at runtime via `gdrive`:
+- **Never hardcode** spreadsheet IDs, personal balances, real monetary caps, account numbers, buyer usernames/order IDs, or private bill details in NixConfig or skills.
+- Always resolve spreadsheet IDs dynamically at runtime via `gdrive` using the queries above, then read/write via `gsheets` (`gsheets readonly read`, `gsheets mutate batch`, `gsheets mutate raw-batch`).
+- Keep Firefly III and `gastos` in sync whenever adding, editing, or deleting personal transactions or recurring subscriptions (load `firefly` for Firefly III API details).
 
-```bash
-gdrive files search --query "name = 'gastos' and mimeType = 'application/vnd.google-apps.spreadsheet' and trashed = false"
-```
+## Spreadsheet Design & Visual Symmetry Guide
 
-- Read/write the sheet via `gsheets` (`gsheets readonly read`, `gsheets mutate batch`, `gsheets mutate raw-batch`).
-- Keep Firefly III and the spreadsheet in sync whenever adding, editing, or deleting transactions or recurring subscriptions (load `firefly` for Firefly III API details).
+Follow these standards whenever creating, extending, or polishing any finance spreadsheet so every sheet looks cohesive, balanced, and scannable at a glance:
 
-## Spreadsheet Architecture
+### Visual Language
+- **No native Google Charts:** Prefer **KPI hero cards**, **structured summary cards**, **color-coded status pills**, **conditional formatting**, and inline **`REPT("█", ...)` progress bars** — cleaner, denser, and never overlap data.
+- **Typography:** **`Inter`** everywhere. Banner title `14–16pt bold`, subtitle `9pt muted`, card headers `10pt bold`, column subheaders `9pt bold`, data `10pt regular`, KPI big numbers `18–20pt bold`.
+- **Canvas & Gridlines:** Hide gridlines (`hideGridlines: true`) on dashboard (`Resumo`) tabs; keep subtle horizontal borders (`#e2e8f0`) inside cards and clean white card surfaces.
+- **Color Palette (Dark Slate + Semantic Soft Pills):**
+  - Banner header: `#0f172a` (white text, `#94a3b8` subtitle)
+  - Card / table headers: `#1e293b` (white text)
+  - Subheaders / total rows: `#f1f5f9` (`#0f172a` or `#475569` text)
+  - Borders: `#e2e8f0`
+  - **Editable inputs:** soft blue fill `#eff6ff` with `#1d4ed8` bold text so users instantly know which cells are safe to type into
+  - **Semantic pills:** Positive / Paid / In-budget `#dcfce7` / `#15803d`; Warning / Pending / In-use `#fef3c7` / `#b45309`; Negative / Over-budget / Out `#fee2e2` / `#b91c1c`; Direct / Info `#eff6ff` / `#1d4ed8`; Marketplace / Shopee `#ffedd5` / `#c2410c`; Installment (`Sim`) `#ede9fe` / `#6d28d9`.
+- **Number & Date Formatting:** Brazilian currency `"R$" #,##0.00` (right-aligned), percentages `0.0%` (right-aligned), quantities `#,##0` (centered), dates `dd/mm/yyyy` or `yyyy-mm-dd` (centered), months `'YYYY-MM` formatted as `TEXT` (centered).
 
-Design rules: **visual, clean, scannable, no charts** (prefer KPI cards, color-coded status pills, conditional formatting, and `REPT` progress bars). Keep `Inter` font, `R$` currency format (`"R$" #,##0.00`), and hidden gridlines on dashboard tabs.
+### Symmetry & Layout Discipline
+- **Balanced Grid Geometry:** Design dashboards on a consistent column grid (typically 11 columns `A:K`) split symmetrically into **left + right card pairs** separated by a dedicated spacer column (`F`, or a well-proportioned column when shared with a wider lower table).
+- **Aligned Edges & Card Rhythm:** Match top/bottom edges of paired cards, keep uniform 1-row gaps between vertical sections, and align KPI cards evenly across the full dashboard width (e.g., 4 cards spanning `A:K` cleanly).
+- **No Clipped Text or Cramped Numbers:** Always set explicit `pixelSize` column widths and row heights (`updateDimensionProperties`) so headers, currency values, pills, and subtitles never clip or wrap awkwardly.
+- **Frozen Controls Above Filters:** Freeze title/control/header rows (`frozenRowCount`) above data tables, and keep any filter toolbars or summary bars **above** the `BasicFilter` range so filtering never hides controls.
+- **Verify Every Build Visually via Read-Back:** After every structural or formula batch, read back evaluated dashboard ranges with `--value-render-option FORMATTED_VALUE` to confirm zero `#REF!`, `#ERROR!`, `#N/A`, `0`-value broken ranges, or shifted references.
+
+## Personal Spreadsheet Architecture (`gastos`)
 
 ### `Resumo` (Dashboard)
 
@@ -78,7 +103,31 @@ Design rules: **visual, clean, scannable, no charts** (prefer KPI cards, color-c
 - **Never modify values, formulas, or table data on the `VR` tab** unless Lucky explicitly asks to change its data.
 - Visual/formatting-only updates are allowed when requested.
 
-## Transaction Categorization Rules
+## Business Spreadsheet Architecture (`Finanças Fruteira` — FruteiraLab)
+
+Dedicated Portuguese business spreadsheet for **FruteiraLab** (3D-printing venture by **Fernando & Vick**). Always use **`Fernando`** and **`Vick`** (never `Lucky` or `Irmã`) inside this spreadsheet, and **do not** add a partner-split card on `Resumo`.
+
+### Tab Layout (5 Tabs)
+
+- **`Resumo` (Dashboard):**
+  - **Hero KPIs (`A4:K6`):** `Total Investido (Despesas)`, `Receita Líquida (Vendas)` (subtitle shows gross sales, marketplace fees, and order count), `Resultado Líquido`, and `Parcelas em Aberto`.
+  - **Middle pair (`Rows 8–16`):** Left `GASTOS POR CATEGORIA` (`A8:E16`) with `REPT("█", ...)` share bars (`Equipamentos`, `Filamentos`, `Embalagens`, `Insumos & Acessórios`, `Frete & Logística`, `Marketing & Taxas`, `Outros`); Right `RESUMO OPERACIONAL` (`G8:K14`) showing `Filamentos em Estoque` (spools & kg), `Custo Médio / kg Filamento`, `Já Pago (Realizado)`, `A Pagar (Futuro)`, and `Payback (Progresso)`.
+  - **Bottom pair (`Rows 18–32`):** Left `FLUXO DE CAIXA MENSAL` (`A18:F32`) comparing monthly `Despesas / Parcelas` vs net `Vendas (Receita)` with `Positivo`/`Investimento` pills; Right `VENDAS POR CANAL` (`G18:K22`) breaking down `Shopee` vs `Direto` (`Pedidos`, `Bruto`, `Taxas`, `Líquido`).
+- **`Compras` (Order-Level Purchases):**
+  - 1 row per purchase order with `Data`, `Descrição`, `Categoria`, `Fornecedor`, `Qtd`, `Valor Total`, `Forma / Parcelas`, `Quem Pagou` dropdown (`Fernando`, `Vick`, `Dividido 50/50`, `Caixa Fruteira`, `A definir`), `Status`, `Mês`, and `Observações`.
+  - Record actual **paid** total after discounts (note list price or coupon/discount in `Observações`). For installment purchases where `N × parcela` differs slightly from list price, record the exact installment sum.
+- **`Parcelas` (Monthly Cashflow Schedule):**
+  - Expands every purchase from `Compras` into its monthly billing entries (`1/N..N/N` for installments, `1x` for cash purchases) with auto `Status` (`Realizado`/`Futuro` via `TODAY()`) and `Mês` (`ARRAYFORMULA`). Feeds `Resumo` realized/future totals and monthly cashflow.
+- **`Vendas` (Sales & Marketplace Fees):**
+  - 12 columns (`Data`, `Canal`, `Cliente`, `Produto`, `Variação / Cor`, `Qtd`, `Valor Bruto`, `Taxa Canal`, `Valor Líquido`, `Status`, `Mês`, `Observações / Pedido`).
+  - **Shopee fee rule:** Log `Valor Bruto` as the **base product price × quantity** (not Shopee's buyer-paid total, which varies with buyer shipping and platform vouchers — preserve buyer-paid total + Order ID in `Observações / Pedido`). `Taxa Canal` auto-calculates `=IF(B="Shopee", ROUND(G*0.2801603206, 2), 0)` (`28.01603206%`), and `Valor Líquido` auto-calculates `=G-H`.
+  - **Direct sales (`Direto`):** `Taxa Canal` is `0`; `Valor Líquido = Valor Bruto`.
+  - `Resumo` always aggregates **`Valor Líquido`** (`Vendas!I5:I500`) for net revenue, monthly cashflow, and payback.
+- **`Filamentos` (Spool Inventory):**
+  - 1 row per spool (`Data Compra`, `Material`, `Cor`, `Marca / Loja`, `SKU`, `Peso Inicial (g)`, `Custo (R$)`, `Status` dropdown `Lacrado`/`Em uso`/`Acabou`, `Observações`).
+  - When counting active spools in `Resumo`, always guard against blank rows with `COUNTIFS(Filamentos!B5:B200,"<>",Filamentos!H5:H200,"<>Acabou")`.
+
+## Personal Transaction Categorization Rules (`gastos` & Firefly III)
 
 Apply these rules consistently whenever logging or reconciling transactions across `gastos` and Firefly III:
 
