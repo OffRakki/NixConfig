@@ -89,6 +89,24 @@
       cols="''${COLUMNS:-$(${pkgs.ncurses}/bin/tput cols 2>/dev/null || echo 132)}"
       COLUMNS="$cols" ${lib.getExe agyStatusline} --banner || true
     fi
+    # Over SSH, agy skips GNOME Keyring and falls back to antigravity-oauth-token,
+    # which local agy and antigravity-usage delete on hourly keyring refresh.
+    # Reuse the unlocked keyring whenever org.freedesktop.secrets is reachable.
+    if [ -n "''${SSH_CONNECTION:-}''${SSH_CLIENT:-}''${SSH_TTY:-}" ]; then
+      if [ -z "''${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+        bus_path="''${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus"
+        if [ -S "$bus_path" ]; then
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$bus_path"
+        fi
+      fi
+      locked=$(${pkgs.systemd}/bin/busctl --user get-property \
+        org.freedesktop.secrets \
+        /org/freedesktop/secrets/aliases/default \
+        org.freedesktop.Secret.Collection Locked 2>/dev/null || true)
+      if [ "$locked" = "b false" ]; then
+        unset SSH_CONNECTION SSH_CLIENT SSH_TTY
+      fi
+    fi
     if [ "$use_bili" = true ]; then
       exec env BILI_AGY_WRAPPED=1 BILI_QUIET=1 ${lib.getExe sharedTools.bili} antigravity -- "$@"
     fi
