@@ -7,26 +7,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const RESET: &str = "\x1b[0m";
-const BOLD: &str = "\x1b[1m";
-
-const SAKURA: Rgb = Rgb(242, 167, 198);
-const PEACH: Rgb = Rgb(252, 201, 185);
-const LAVENDER: Rgb = Rgb(199, 184, 245);
-const SKY: Rgb = Rgb(159, 211, 242);
-
-const TELEMETRY: &str = "◈  SAKURA CYBERDECK  ◈";
-
-const ANIME_ART: &[&str] = &[
-    "⠀⠀⠂⠈⣿⣷⣿⣿⣿⡅⡹⢿⠆⠙⠋⠉⠻⠿⣿⣿⣿⣿⣿⣿⣮⠻⣦⡙⢷⡑⠘⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣷⣌⠡⠌⠂⣙⠻⣛⠻⠷⠐⠈⠛⢱⣮⠁⠐⠀",
-    "⠀⠂⠈⣿⡇⢿⢹⣿⣶⠐⠁⠀⣀⣠⣤⠄⠀⠀⠈⠙⠻⣿⣿⣿⣦⣵⣌⠻⣷⢝⠦⠚⢿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⢟⣻⣿⣊⡃⠀⣙⠿⣿⣿⣿⣎⢮⡀⢮⣽⠁⠐",
-    "⠂⠈⣿⣿⣧⡸⡎⡛⡩⠖⠀⣴⣿⣿⣿⠀⠀⠀⠀⠸⠇⠀⠙⢿⣿⣿⣿⣷⣌⢷⣑⢷⣄⠻⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⡿⣫⠶⠛⠉⠀⠁⠀⠈⠈⠀⠠⠜⠻⣿⣆⢿⣼⣿⣿⠁",
-    " ⠈⣿⣿⣿⣧⢧⣧⢻⣦⢀⣹⣿⣿⣿⣇⠀⠄⠀⠀⠀⡀⠀⠈⢻⣿⣿⣿⣿⣷⣝⢦⡹⠷⡙⢿⣿⣿⣿⣿⣿⣿⣿⣿⠈⠁⠀⠀⠀⠁⠀⠀⠀⠱⣶⣄⡀⠀⠈⠛⠜⣿⣿⣿⣿",
-    "⠀⠊⢫⣿⣏⣿⡌⣼⣄⢫⡌⣿⣿⣿⣿⣿⣦⡈⠲⣄⣤⣤⡡⢀⣠⣿⣿⣿⣿⣿⣿⣷⣼⣍⢬⣦⡙⣿⣿⣿⣿⣿⣯⢁⡄⠀⡀⡀⠀⠄⢈⣠⢪⠀⣿⣿⣿⣦⠀⢉⢂⠹⡿⣿⣿",
-    "⠀⠀⠄⢹⢃⢻⣟⠙⣿⣦⠱⢻⣿⣿⣿⣿⣿⣿⣷⣬⣍⣭⣥⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣶⡙⢿⣼⡿⣿⣿⣿⣿⣿⣷⣄⠘⣱⢦⣤⡴⡿⢈⣼⣿⣿⣿⣇⣴⣶⣮⣅⢻⣿⡏",
-    "⠀⠀⠈⠹⣇⢡⢿⡆⠻⣿⣷⠀⢻⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣷⣍⡻⣿⣟⣻⣿⣿⣿⣿⣷⣦⣥⣬⣤⣴⣾⣿⣿⣿⣿⣷⣿⣿⣿⣿⣷⡜⠃",
-    "⠀⠀⠀⢀⣘⠈⢂⠃⣧⡹⣿⣷⡄⠙⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣮⣅⡙⢿⣟⠿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠋⡕⠂",
-    "⠀⠀⠀⠀⠀⠀⠛⢷⣜⢷⡌⠻⣿⣿⣦⣝⣻⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣯⣹⣷⣦⣹⢿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠿⠉⠃⠀",
-];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Rgb(u8, u8, u8);
@@ -581,68 +561,6 @@ fn render_title(payload: &Value) -> String {
     sanitize_title(&raw)
 }
 
-fn lerp_u8(a: u8, b: u8, t: f64) -> u8 {
-    (f64::from(a) + (f64::from(b) - f64::from(a)) * t).round() as u8
-}
-
-fn gradient_line(text: &str, from: Rgb, to: Rgb, bold: bool) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let span = chars.len().saturating_sub(1).max(1) as f64;
-    let prefix = if bold { BOLD } else { "" };
-    let mut out = String::with_capacity(text.len() * 8);
-    for (idx, ch) in chars.iter().enumerate() {
-        if ch.is_whitespace() || *ch == '\u{2800}' {
-            out.push(*ch);
-            continue;
-        }
-        let t = idx as f64 / span;
-        let color = Rgb(
-            lerp_u8(from.0, to.0, t),
-            lerp_u8(from.1, to.1, t),
-            lerp_u8(from.2, to.2, t),
-        );
-        out.push_str(prefix);
-        out.push_str(&color.fg());
-        out.push(*ch);
-        out.push_str(RESET);
-    }
-    out
-}
-
-fn clip_center(line: &str, max_cols: usize) -> String {
-    let chars: Vec<char> = line.chars().collect();
-    if chars.len() <= max_cols {
-        return line.to_string();
-    }
-    let start = (chars.len() - max_cols) / 2;
-    chars[start..start + max_cols].iter().collect()
-}
-
-fn render_banner(columns: usize) -> String {
-    if columns < 40 {
-        return String::new();
-    }
-    let mut lines = Vec::with_capacity(ANIME_ART.len() + 2);
-    for row in ANIME_ART {
-        let clipped = clip_center(row, columns);
-        let pad = columns.saturating_sub(clipped.chars().count()) / 2;
-        lines.push(format!(
-            "{}{}",
-            " ".repeat(pad),
-            gradient_line(&clipped, SAKURA, SKY, false)
-        ));
-    }
-    let tel_clipped = clip_center(TELEMETRY, columns);
-    let tel_pad = columns.saturating_sub(tel_clipped.chars().count()) / 2;
-    lines.push(String::new());
-    lines.push(format!(
-        "{}{}",
-        " ".repeat(tel_pad),
-        gradient_line(&tel_clipped, PEACH, LAVENDER, true)
-    ));
-    lines.join("\n")
-}
-
 fn read_stdin_json() -> Value {
     let mut buf = String::new();
     if io::stdin().read_to_string(&mut buf).is_err() || buf.trim().is_empty() {
@@ -656,16 +574,6 @@ fn main() {
         .nth(1)
         .unwrap_or_else(|| "--statusline".to_string());
     match mode.as_str() {
-        "--banner" => {
-            let cols = env::var("COLUMNS")
-                .ok()
-                .and_then(|c| c.parse::<usize>().ok())
-                .unwrap_or(132);
-            let banner = render_banner(cols);
-            if !banner.is_empty() {
-                println!("{banner}\n");
-            }
-        }
         "--title" => {
             let payload = read_stdin_json();
             println!("{}", render_title(&payload));
@@ -842,13 +750,5 @@ mod tests {
             "agent_state": "idle"
         }));
         assert_eq!(idle_title, "agy — NixConfig");
-    }
-
-    #[test]
-    fn renders_sakura_banner_and_skips_narrow_terminals() {
-        let banner = render_banner(100);
-        assert!(banner.contains("SAKURA") || banner.contains("\x1b[38;2;"));
-        assert_eq!(banner.lines().count(), ANIME_ART.len() + 2);
-        assert!(render_banner(30).is_empty());
     }
 }

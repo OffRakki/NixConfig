@@ -18,7 +18,7 @@ rustPlatform.buildRustPackage {
 
   meta = {
     mainProgram = "agy-statusline";
-    description = "Powerline statusline, window title, and Sakura CyberDeck banner for Antigravity CLI";
+    description = "Powerline statusline and window title for Antigravity CLI";
     license = lib.licenses.mit;
     platforms = lib.platforms.linux;
   };
