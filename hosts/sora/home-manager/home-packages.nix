@@ -1,5 +1,6 @@
 {pkgs, ...}: {
   home.packages = with pkgs; [
+    peazip
     aria2
     tailcat
     chromium
