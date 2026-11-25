@@ -7,6 +7,7 @@ pub enum Command {
     Help,
     Status,
     Backend(Option<String>),
+    Resume(Option<String>),
     New,
     Cd(Option<String>),
     Cancel,
@@ -34,6 +35,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
         "/help" | "/start" => Command::Help,
         "/status" => Command::Status,
         "/backend" => Command::Backend(arg),
+        "/resume" | "/sessions" | "/switch" => Command::Resume(arg),
         "/new" => Command::New,
         "/cd" => Command::Cd(arg),
         "/cancel" => Command::Cancel,
@@ -44,6 +46,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
 pub fn help_text() -> &'static str {
     "Commands:\n\
      /status - show backend, session, workdir, and state\n\
+     /resume [#|id] - pick or switch to a recent session (aliases: /sessions, /switch)\n\
      /backend [agy|pi] - show or switch AI backend\n\
      /new - start a fresh conversation/session for the active backend\n\
      /cd <path> - change working directory\n\
@@ -139,6 +142,15 @@ mod tests {
         assert_eq!(
             parse_command("/cd ~/Projects"),
             Some(Command::Cd(Some("~/Projects".into())))
+        );
+        assert_eq!(parse_command("/resume"), Some(Command::Resume(None)));
+        assert_eq!(
+            parse_command("/switch 2"),
+            Some(Command::Resume(Some("2".into())))
+        );
+        assert_eq!(
+            parse_command("/sessions abc123"),
+            Some(Command::Resume(Some("abc123".into())))
         );
         assert_eq!(parse_command("plain message"), None);
     }

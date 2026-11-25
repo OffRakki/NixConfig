@@ -1,5 +1,6 @@
 mod backend;
 mod commands;
+mod sessions;
 mod state;
 mod telegram;
 
@@ -7,13 +8,14 @@ use anyhow::{Context, Result, anyhow};
 use backend::{RunnerConfig, run_prompt};
 use clap::{Args, Parser, Subcommand};
 use commands::{Command, format_status, handle_backend, handle_cd, help_text, parse_command};
+use sessions::{SessionInfo, list_recent_sessions};
 use state::{Backend, BridgeState};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use telegram::TelegramClient;
+use telegram::{CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, TelegramClient};
 use tokio::sync::{Mutex, oneshot};
 
 #[derive(Parser)]
@@ -156,6 +158,11 @@ async fn serve_loop(ctx: Arc<AppContext>) -> Result<()> {
                         }
                     }
 
+                    if let Some(cq) = update.callback_query {
+                        handle_callback_query(Arc::clone(&ctx), cq).await;
+                        continue;
+                    }
+
                     let Some(msg) = update.message else {
                         continue;
                     };
@@ -209,6 +216,10 @@ async fn handle_message(ctx: Arc<AppContext>, text: String) {
                     eprintln!("tg-bridge: failed to save state: {e}");
                 }
                 msg
+            }
+            Command::Resume(arg) => {
+                handle_resume(Arc::clone(&ctx), arg.as_deref()).await;
+                return;
             }
             Command::New => {
                 let mut st = ctx.state.lock().await;
@@ -323,6 +334,186 @@ async fn handle_message(ctx: Arc<AppContext>, text: String) {
             eprintln!("tg-bridge: failed to send reply: {e}");
         }
     });
+}
+
+async fn handle_resume(ctx: Arc<AppContext>, arg: Option<&str>) {
+    let (backend, active_id) = {
+        let st = ctx.state.lock().await;
+        (st.backend, st.active_session().map(str::to_string))
+    };
+
+    let sessions = list_recent_sessions(backend, 8);
+
+    if let Some(query) = arg {
+        let chosen = if let Ok(idx) = query.parse::<usize>() {
+            idx.checked_sub(1).and_then(|i| sessions.get(i))
+        } else {
+            sessions.iter().find(|s| s.id.starts_with(query))
+        };
+
+        let reply = match chosen {
+            Some(info) => apply_session_selection(&ctx, info).await,
+            None => {
+                // Allow resuming an arbitrary full ID even if older than the top 8.
+                if query.len() >= 8 && query.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                {
+                    let manual = SessionInfo {
+                        id: query.to_string(),
+                        backend,
+                        workdir: None,
+                        preview: String::new(),
+                        sort_ts: 0,
+                    };
+                    apply_session_selection(&ctx, &manual).await
+                } else {
+                    format!(
+                        "No recent {backend} session matched '{query}'. Send /resume to list recent sessions."
+                    )
+                }
+            }
+        };
+        if let Err(e) = ctx.tg.send_message(ctx.allowed_id, &reply, false).await {
+            eprintln!("tg-bridge: failed to send /resume reply: {e}");
+        }
+        return;
+    }
+
+    if sessions.is_empty() {
+        let _ = ctx
+            .tg
+            .send_message(
+                ctx.allowed_id,
+                &format!("No recent {backend} sessions found."),
+                false,
+            )
+            .await;
+        return;
+    }
+
+    let mut lines = vec![format!(
+        "Recent {backend} sessions (tap a button or send /resume <# or id>):"
+    )];
+    let mut buttons: Vec<InlineKeyboardButton> = Vec::new();
+    for (idx, info) in sessions.iter().enumerate() {
+        let n = idx + 1;
+        let marker = if active_id.as_deref() == Some(info.id.as_str()) {
+            " *"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "{n}.{marker} [{}] {} ({})",
+            info.workspace_label(),
+            info.preview,
+            info.short_id()
+        ));
+        buttons.push(InlineKeyboardButton {
+            text: format!("{n}{marker}"),
+            callback_data: format!("resume:{backend}:{}", info.id),
+        });
+    }
+
+    let mut rows: Vec<Vec<InlineKeyboardButton>> = buttons.chunks(4).map(|c| c.to_vec()).collect();
+    rows.push(vec![InlineKeyboardButton {
+        text: "New session".into(),
+        callback_data: format!("resume:{backend}:new"),
+    }]);
+
+    let keyboard = InlineKeyboardMarkup {
+        inline_keyboard: rows,
+    };
+    if let Err(e) = ctx
+        .tg
+        .send_message_with_keyboard(ctx.allowed_id, &lines.join("\n"), &keyboard)
+        .await
+    {
+        eprintln!("tg-bridge: failed to send /resume keyboard: {e}");
+    }
+}
+
+async fn handle_callback_query(ctx: Arc<AppContext>, cq: CallbackQuery) {
+    // Strict allowlist check on both sender and chat.
+    if cq.from.id != ctx.allowed_id {
+        return;
+    }
+    if let Some(msg) = &cq.message
+        && msg.chat.id != ctx.allowed_id
+    {
+        return;
+    }
+
+    let Some(data) = cq.data.as_deref() else {
+        let _ = ctx.tg.answer_callback_query(&cq.id, None).await;
+        return;
+    };
+
+    let Some(rest) = data.strip_prefix("resume:") else {
+        let _ = ctx.tg.answer_callback_query(&cq.id, None).await;
+        return;
+    };
+
+    let mut parts = rest.splitn(2, ':');
+    let Some(backend) = parts.next().and_then(Backend::parse) else {
+        let _ = ctx
+            .tg
+            .answer_callback_query(&cq.id, Some("Invalid backend"))
+            .await;
+        return;
+    };
+    let Some(target) = parts.next() else {
+        let _ = ctx.tg.answer_callback_query(&cq.id, None).await;
+        return;
+    };
+
+    let reply = if target == "new" {
+        let mut st = ctx.state.lock().await;
+        st.backend = backend;
+        st.reset_active_session();
+        if let Err(e) = st.save(&ctx.state_path) {
+            eprintln!("tg-bridge: failed to save state: {e}");
+        }
+        format!("Started fresh {backend} session.")
+    } else {
+        let found = list_recent_sessions(backend, 20)
+            .into_iter()
+            .find(|s| s.id == target)
+            .unwrap_or(SessionInfo {
+                id: target.to_string(),
+                backend,
+                workdir: None,
+                preview: String::new(),
+                sort_ts: 0,
+            });
+        apply_session_selection(&ctx, &found).await
+    };
+
+    let _ = ctx.tg.answer_callback_query(&cq.id, Some("Switched")).await;
+    if let Err(e) = ctx.tg.send_message(ctx.allowed_id, &reply, false).await {
+        eprintln!("tg-bridge: failed to send callback confirmation: {e}");
+    }
+}
+
+async fn apply_session_selection(ctx: &AppContext, info: &SessionInfo) -> String {
+    let mut st = ctx.state.lock().await;
+    st.backend = info.backend;
+    match info.backend {
+        Backend::Agy => st.agy_conversation_id = Some(info.id.clone()),
+        Backend::Pi => st.pi_session_id = Some(info.id.clone()),
+    }
+    if let Some(dir) = &info.workdir
+        && dir.is_dir()
+    {
+        st.workdir = dir.clone();
+    }
+    if let Err(e) = st.save(&ctx.state_path) {
+        eprintln!("tg-bridge: failed to save state: {e}");
+    }
+    format!(
+        "Resumed {} session {}\nWorkdir: {}",
+        info.backend,
+        info.short_id(),
+        st.workdir.display()
+    )
 }
 
 fn load_token(auth: &AuthArgs) -> Result<String> {

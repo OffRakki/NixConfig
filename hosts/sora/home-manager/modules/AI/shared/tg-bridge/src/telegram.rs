@@ -23,6 +23,15 @@ struct ApiResponse<T> {
 pub struct Update {
     pub update_id: i64,
     pub message: Option<Message>,
+    pub callback_query: Option<CallbackQuery>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CallbackQuery {
+    pub id: String,
+    pub from: User,
+    pub message: Option<Message>,
+    pub data: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -42,12 +51,23 @@ pub struct User {
     pub id: i64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct InlineKeyboardButton {
+    pub text: String,
+    pub callback_data: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InlineKeyboardMarkup {
+    pub inline_keyboard: Vec<Vec<InlineKeyboardButton>>,
+}
+
 #[derive(Serialize)]
 struct GetUpdatesReq {
     #[serde(skip_serializing_if = "Option::is_none")]
     offset: Option<i64>,
     timeout: u64,
-    allowed_updates: [&'static str; 1],
+    allowed_updates: [&'static str; 2],
 }
 
 #[derive(Serialize)]
@@ -55,6 +75,15 @@ struct SendMessageReq<'a> {
     chat_id: i64,
     text: &'a str,
     disable_notification: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply_markup: Option<&'a InlineKeyboardMarkup>,
+}
+
+#[derive(Serialize)]
+struct AnswerCallbackReq<'a> {
+    callback_query_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -80,7 +109,7 @@ impl TelegramClient {
         let req = GetUpdatesReq {
             offset,
             timeout: timeout_secs,
-            allowed_updates: ["message"],
+            allowed_updates: ["message", "callback_query"],
         };
         let resp = self
             .http
@@ -106,12 +135,34 @@ impl TelegramClient {
     }
 
     pub async fn send_message(&self, chat_id: i64, text: &str, silent: bool) -> Result<()> {
+        self.send_message_inner(chat_id, text, silent, None).await
+    }
+
+    pub async fn send_message_with_keyboard(
+        &self,
+        chat_id: i64,
+        text: &str,
+        keyboard: &InlineKeyboardMarkup,
+    ) -> Result<()> {
+        self.send_message_inner(chat_id, text, false, Some(keyboard))
+            .await
+    }
+
+    async fn send_message_inner(
+        &self,
+        chat_id: i64,
+        text: &str,
+        silent: bool,
+        keyboard: Option<&InlineKeyboardMarkup>,
+    ) -> Result<()> {
         let chunks = split_message(text, MAX_CHUNK_CHARS);
-        for chunk in chunks {
+        let last_idx = chunks.len().saturating_sub(1);
+        for (idx, chunk) in chunks.into_iter().enumerate() {
             let req = SendMessageReq {
                 chat_id,
                 text: &chunk,
                 disable_notification: silent,
+                reply_markup: if idx == last_idx { keyboard } else { None },
             };
             let resp = self
                 .http
@@ -139,6 +190,30 @@ impl TelegramClient {
                 ));
             }
         }
+        Ok(())
+    }
+
+    pub async fn answer_callback_query(
+        &self,
+        callback_query_id: &str,
+        text: Option<&str>,
+    ) -> Result<()> {
+        let req = AnswerCallbackReq {
+            callback_query_id,
+            text,
+        };
+        let _ = self
+            .http
+            .post(self.endpoint("answerCallbackQuery"))
+            .json(&req)
+            .send()
+            .await
+            .map_err(|e| {
+                anyhow!(
+                    "telegram answerCallbackQuery failed: {}",
+                    sanitize_error(&e)
+                )
+            })?;
         Ok(())
     }
 
