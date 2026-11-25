@@ -1,0 +1,391 @@
+use crate::telegram::{Message, TelegramClient};
+use anyhow::{Context, Result, anyhow};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::process::Command;
+
+const WHISPER_DEFAULT_NAME: &str = "ggml-small-q5_1.bin";
+const WHISPER_DEFAULT_URL: &str =
+    "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin";
+const MAX_STORED_MEDIA_FILES: usize = 100;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    pub file_id: String,
+    pub kind: &'static str,
+    pub file_name: Option<String>,
+    pub mime_type: Option<String>,
+    pub transcribe: bool,
+}
+
+pub fn extract_attachment(msg: &Message) -> Option<Attachment> {
+    if let Some(voice) = &msg.voice {
+        return Some(Attachment {
+            file_id: voice.file_id.clone(),
+            kind: "voice message",
+            file_name: Some("voice.ogg".into()),
+            mime_type: voice.mime_type.clone().or_else(|| Some("audio/ogg".into())),
+            transcribe: true,
+        });
+    }
+    if let Some(vn) = &msg.video_note {
+        return Some(Attachment {
+            file_id: vn.file_id.clone(),
+            kind: "video note",
+            file_name: Some("video_note.mp4".into()),
+            mime_type: Some("video/mp4".into()),
+            transcribe: true,
+        });
+    }
+    if let Some(audio) = &msg.audio {
+        return Some(Attachment {
+            file_id: audio.file_id.clone(),
+            kind: "audio file",
+            file_name: audio.file_name.clone(),
+            mime_type: audio.mime_type.clone(),
+            transcribe: true,
+        });
+    }
+    if let Some(photos) = &msg.photo
+        && let Some(best) = photos.iter().max_by_key(|p| {
+            p.file_size
+                .unwrap_or(u64::from(p.width) * u64::from(p.height))
+        })
+    {
+        return Some(Attachment {
+            file_id: best.file_id.clone(),
+            kind: "image",
+            file_name: Some("photo.jpg".into()),
+            mime_type: Some("image/jpeg".into()),
+            transcribe: false,
+        });
+    }
+    if let Some(doc) = &msg.document {
+        return Some(Attachment {
+            file_id: doc.file_id.clone(),
+            kind: "file",
+            file_name: doc.file_name.clone(),
+            mime_type: doc.mime_type.clone(),
+            transcribe: false,
+        });
+    }
+    if let Some(video) = &msg.video {
+        return Some(Attachment {
+            file_id: video.file_id.clone(),
+            kind: "video",
+            file_name: video.file_name.clone().or_else(|| Some("video.mp4".into())),
+            mime_type: video.mime_type.clone(),
+            transcribe: false,
+        });
+    }
+    None
+}
+
+pub async fn download_attachment(
+    tg: &TelegramClient,
+    state_dir: &Path,
+    att: &Attachment,
+) -> Result<PathBuf> {
+    let tg_file = tg.get_file(&att.file_id).await?;
+    let remote_path = tg_file.file_path.ok_or_else(|| {
+        anyhow!(
+            "Telegram did not return a downloadable file_path (file may exceed 20 MB Bot API limit)"
+        )
+    })?;
+
+    let media_dir = state_dir.join("media");
+    fs::create_dir_all(&media_dir)
+        .with_context(|| format!("failed to create media dir {}", media_dir.display()))?;
+
+    let base_name = att
+        .file_name
+        .as_deref()
+        .or_else(|| Path::new(&remote_path).file_name().and_then(|n| n.to_str()))
+        .unwrap_or("attachment.bin");
+    let safe_name = sanitize_filename(base_name);
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let dest = media_dir.join(format!("{ts}_{safe_name}"));
+
+    tg.download_file(&remote_path, &dest).await?;
+    prune_old_media(&media_dir, MAX_STORED_MEDIA_FILES);
+    Ok(dest)
+}
+
+pub async fn transcribe_audio(
+    audio_path: &Path,
+    state_dir: &Path,
+    tg: &TelegramClient,
+    chat_id: i64,
+) -> Result<String> {
+    let model = ensure_whisper_model(state_dir, tg, chat_id).await?;
+
+    let wav_path = std::env::temp_dir().join(format!("tg-bridge-{}.wav", uuid::Uuid::new_v4()));
+    let ff = Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-i"])
+        .arg(audio_path)
+        .args(["-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
+        .arg(&wav_path)
+        .output()
+        .await
+        .context("failed to spawn ffmpeg (is ffmpeg on PATH?)")?;
+
+    if !ff.status.success() {
+        let _ = fs::remove_file(&wav_path);
+        let stderr = String::from_utf8_lossy(&ff.stderr);
+        return Err(anyhow!("ffmpeg conversion failed: {}", stderr.trim()));
+    }
+
+    let out = Command::new("whisper-cli")
+        .arg("-m")
+        .arg(&model)
+        .arg("-f")
+        .arg(&wav_path)
+        .args(["-l", "auto", "--no-timestamps", "--no-prints"])
+        .output()
+        .await
+        .context("failed to spawn whisper-cli (is whisper-cpp on PATH?)");
+
+    let _ = fs::remove_file(&wav_path);
+    let out = out?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(anyhow!("whisper-cli failed: {}", stderr.trim()));
+    }
+
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let cleaned = clean_whisper_output(&raw);
+    if cleaned.is_empty() {
+        return Err(anyhow!("whisper-cli returned empty transcription"));
+    }
+    Ok(cleaned)
+}
+
+async fn ensure_whisper_model(
+    state_dir: &Path,
+    tg: &TelegramClient,
+    chat_id: i64,
+) -> Result<PathBuf> {
+    if let Some(found) = find_whisper_model(state_dir) {
+        return Ok(found);
+    }
+
+    let models_dir = state_dir.join("models");
+    fs::create_dir_all(&models_dir)
+        .with_context(|| format!("failed to create models dir {}", models_dir.display()))?;
+    let dest = models_dir.join(WHISPER_DEFAULT_NAME);
+
+    let _ = tg
+        .send_message(
+            chat_id,
+            "Downloading Whisper model (first voice note only, ~190 MB)...",
+            true,
+        )
+        .await;
+
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(300))
+        .build()?;
+    let resp = http
+        .get(WHISPER_DEFAULT_URL)
+        .send()
+        .await
+        .context("failed to download Whisper model")?;
+    if !resp.status().is_success() {
+        return Err(anyhow!(
+            "Whisper model download failed with HTTP {}",
+            resp.status()
+        ));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .context("failed reading Whisper model bytes")?;
+
+    let tmp = dest.with_extension("bin.part");
+    fs::write(&tmp, &bytes)
+        .with_context(|| format!("failed writing Whisper model to {}", tmp.display()))?;
+    fs::rename(&tmp, &dest)
+        .with_context(|| format!("failed finalizing Whisper model at {}", dest.display()))?;
+
+    Ok(dest)
+}
+
+fn find_whisper_model(state_dir: &Path) -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("TG_BRIDGE_WHISPER_MODEL") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    let mut candidates = vec![state_dir.join("models").join(WHISPER_DEFAULT_NAME)];
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let shared = home.join(".local/share/whisper-cpp");
+        candidates.push(shared.join("ggml-large-v3-turbo-q5_0.bin"));
+        candidates.push(shared.join("ggml-small-q5_1.bin"));
+        candidates.push(shared.join("ggml-small.bin"));
+        candidates.push(shared.join("ggml-base.bin"));
+        candidates.push(
+            home.join(".local/share/antigravity-voice")
+                .join(WHISPER_DEFAULT_NAME),
+        );
+    }
+
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+pub fn build_media_prompt(
+    caption: Option<&str>,
+    kind: &str,
+    saved_path: &Path,
+    mime_type: Option<&str>,
+    transcript: Option<&str>,
+) -> String {
+    let mime_suffix = mime_type
+        .map(|m| format!(" (mime: {m})"))
+        .unwrap_or_default();
+    let caption_clean = caption.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(text) = transcript {
+        let mut out = String::new();
+        if let Some(cap) = caption_clean {
+            out.push_str(cap);
+            out.push_str("\n\n");
+        }
+        out.push_str(text);
+        out.push_str(&format!(
+            "\n\n[Transcribed from Telegram {kind} saved at {}{mime_suffix}]",
+            saved_path.display()
+        ));
+        return out;
+    }
+
+    match caption_clean {
+        Some(cap) => format!(
+            "{cap}\n\n[Attached Telegram {kind}: {}{mime_suffix}. Inspect the file directly to answer.]",
+            saved_path.display()
+        ),
+        None => format!(
+            "Lucky sent a Telegram {kind} without a caption: {}{mime_suffix}. Inspect it and respond appropriately.",
+            saved_path.display()
+        ),
+    }
+}
+
+fn clean_whisper_output(raw: &str) -> String {
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| {
+            !l.is_empty()
+                && !matches!(
+                    *l,
+                    "[BLANK_AUDIO]" | "(blank audio)" | "[MUSIC]" | "[SILENCE]"
+                )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let base = Path::new(name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file.bin");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned.starts_with('.') {
+        format!("file_{cleaned}")
+    } else {
+        cleaned
+    }
+}
+
+fn prune_old_media(media_dir: &Path, max_keep: usize) {
+    let Ok(entries) = fs::read_dir(media_dir) else {
+        return;
+    };
+    let mut files: Vec<(u64, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_file() {
+                return None;
+            }
+            let mtime = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            Some((mtime, p))
+        })
+        .collect();
+
+    if files.len() <= max_keep {
+        return;
+    }
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
+    for (_, old) in files.into_iter().skip(max_keep) {
+        let _ = fs::remove_file(old);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_filename_strips_paths_and_specials() {
+        assert_eq!(
+            sanitize_filename("../../evil file (1).pdf"),
+            "evil_file__1_.pdf"
+        );
+        assert_eq!(sanitize_filename(".hidden"), "file_.hidden");
+    }
+
+    #[test]
+    fn clean_whisper_output_filters_blank_markers() {
+        let raw = "  [BLANK_AUDIO]\n  hello world \n\n  this is a test  \n";
+        assert_eq!(clean_whisper_output(raw), "hello world this is a test");
+    }
+
+    #[test]
+    fn build_media_prompt_handles_transcript_and_attachments() {
+        let p = Path::new("/tmp/a.pdf");
+        let with_cap = build_media_prompt(
+            Some("summarize this"),
+            "file",
+            p,
+            Some("application/pdf"),
+            None,
+        );
+        assert!(with_cap.contains("summarize this"));
+        assert!(with_cap.contains("/tmp/a.pdf"));
+
+        let voice = build_media_prompt(
+            None,
+            "voice message",
+            Path::new("/tmp/v.ogg"),
+            Some("audio/ogg"),
+            Some("check git status"),
+        );
+        assert!(voice.starts_with("check git status"));
+        assert!(voice.contains("/tmp/v.ogg"));
+    }
+}

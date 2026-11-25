@@ -1,5 +1,6 @@
 mod backend;
 mod commands;
+mod media;
 mod sessions;
 mod state;
 mod telegram;
@@ -8,6 +9,9 @@ use anyhow::{Context, Result, anyhow};
 use backend::{RunnerConfig, run_prompt};
 use clap::{Args, Parser, Subcommand};
 use commands::{Command, format_status, handle_backend, handle_cd, help_text, parse_command};
+use media::{
+    Attachment, build_media_prompt, download_attachment, extract_attachment, transcribe_audio,
+};
 use sessions::{SessionInfo, list_recent_sessions};
 use state::{Backend, BridgeState};
 use std::fs;
@@ -166,7 +170,7 @@ async fn serve_loop(ctx: Arc<AppContext>) -> Result<()> {
                     let Some(msg) = update.message else {
                         continue;
                     };
-                    let Some(from) = msg.from else {
+                    let Some(ref from) = msg.from else {
                         continue;
                     };
 
@@ -175,15 +179,12 @@ async fn serve_loop(ctx: Arc<AppContext>) -> Result<()> {
                         continue;
                     }
 
-                    let Some(text) = msg.text else {
-                        continue;
-                    };
-                    let trimmed = text.trim();
-                    if trimmed.is_empty() {
-                        continue;
+                    if let Some(text) = msg.text.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        handle_message(Arc::clone(&ctx), text.to_string()).await;
+                    } else if let Some(att) = extract_attachment(&msg) {
+                        handle_media_message(Arc::clone(&ctx), att, msg.caption).await;
                     }
-
-                    handle_message(Arc::clone(&ctx), trimmed.to_string()).await;
                 }
             }
             Err(e) => {
@@ -261,6 +262,120 @@ async fn handle_message(ctx: Arc<AppContext>, text: String) {
         return;
     }
 
+    spawn_prompt_task(ctx, text).await;
+}
+
+async fn handle_media_message(ctx: Arc<AppContext>, att: Attachment, caption: Option<String>) {
+    let (cancel_tx, mut cancel_rx) = oneshot::channel();
+    {
+        let mut active = ctx.active_task.lock().await;
+        if active.is_some() {
+            let _ = ctx
+                .tg
+                .send_message(
+                    ctx.allowed_id,
+                    "Busy with a running task. Send /cancel to abort it first.",
+                    false,
+                )
+                .await;
+            return;
+        }
+        *active = Some(ActiveTask {
+            cancel_tx: Some(cancel_tx),
+        });
+    }
+
+    let (backend, session_id, workdir) = {
+        let st = ctx.state.lock().await;
+        (
+            st.backend,
+            st.active_session().map(str::to_string),
+            st.workdir.clone(),
+        )
+    };
+
+    tokio::spawn(async move {
+        let typing_tg = ctx.tg.clone();
+        let typing_chat = ctx.allowed_id;
+        let typing_handle = tokio::spawn(async move {
+            loop {
+                let _ = typing_tg.send_typing(typing_chat).await;
+                tokio::time::sleep(Duration::from_secs(4)).await;
+            }
+        });
+
+        let state_dir = ctx
+            .state_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+
+        let prep = tokio::select! {
+            _ = &mut cancel_rx => Err(anyhow!("Cancelled.")),
+            res = async {
+                let saved = download_attachment(&ctx.tg, &state_dir, &att).await?;
+                let transcript = if att.transcribe {
+                    let text = transcribe_audio(&saved, &state_dir, &ctx.tg, ctx.allowed_id).await?;
+                    let _ = ctx
+                        .tg
+                        .send_message(ctx.allowed_id, &format!("🎤 \"{text}\""), true)
+                        .await;
+                    Some(text)
+                } else {
+                    None
+                };
+                Ok::<String, anyhow::Error>(build_media_prompt(
+                    caption.as_deref(),
+                    att.kind,
+                    &saved,
+                    att.mime_type.as_deref(),
+                    transcript.as_deref(),
+                ))
+            } => res,
+        };
+
+        let result = match prep {
+            Ok(prompt) => {
+                run_prompt(
+                    &ctx.runner,
+                    backend,
+                    session_id.as_deref(),
+                    &workdir,
+                    &prompt,
+                    cancel_rx,
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
+
+        typing_handle.abort();
+        *ctx.active_task.lock().await = None;
+
+        let reply = match result {
+            Ok(outcome) => {
+                if let Some(new_sid) = outcome.session_id {
+                    let mut st = ctx.state.lock().await;
+                    match backend {
+                        Backend::Agy => st.agy_conversation_id = Some(new_sid),
+                        Backend::Pi => st.pi_session_id = Some(new_sid),
+                    }
+                    if let Err(e) = st.save(&ctx.state_path) {
+                        eprintln!("tg-bridge: failed to persist session id: {e}");
+                    }
+                }
+                outcome.response
+            }
+            Err(e) => format!("Error ({backend}): {e}"),
+        };
+
+        if let Err(e) = ctx.tg.send_message(ctx.allowed_id, &reply, false).await {
+            eprintln!("tg-bridge: failed to send media reply: {e}");
+        }
+    });
+}
+
+async fn spawn_prompt_task(ctx: Arc<AppContext>, text: String) {
     // Regular prompt: run in background task so /cancel and /status remain responsive.
     let (cancel_tx, cancel_rx) = oneshot::channel();
     {

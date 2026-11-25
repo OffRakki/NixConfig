@@ -39,6 +39,58 @@ pub struct Message {
     pub chat: Chat,
     pub from: Option<User>,
     pub text: Option<String>,
+    pub caption: Option<String>,
+    pub voice: Option<Voice>,
+    pub audio: Option<Audio>,
+    pub photo: Option<Vec<PhotoSize>>,
+    pub document: Option<Document>,
+    pub video: Option<Video>,
+    pub video_note: Option<VideoNote>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Voice {
+    pub file_id: String,
+    pub mime_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Audio {
+    pub file_id: String,
+    pub file_name: Option<String>,
+    pub mime_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PhotoSize {
+    pub file_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub file_size: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Document {
+    pub file_id: String,
+    pub file_name: Option<String>,
+    pub mime_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Video {
+    pub file_id: String,
+    pub file_name: Option<String>,
+    pub mime_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VideoNote {
+    pub file_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TgFile {
+    pub file_path: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -229,6 +281,62 @@ impl TelegramClient {
             .send()
             .await
             .map_err(|e| anyhow!("telegram sendChatAction failed: {}", sanitize_error(&e)))?;
+        Ok(())
+    }
+
+    pub async fn get_file(&self, file_id: &str) -> Result<TgFile> {
+        #[derive(Serialize)]
+        struct GetFileReq<'a> {
+            file_id: &'a str,
+        }
+        let resp = self
+            .http
+            .post(self.endpoint("getFile"))
+            .json(&GetFileReq { file_id })
+            .send()
+            .await
+            .map_err(|e| anyhow!("telegram getFile request failed: {}", sanitize_error(&e)))?;
+
+        let status = resp.status();
+        let body: ApiResponse<TgFile> = resp
+            .json()
+            .await
+            .map_err(|e| anyhow!("telegram getFile decode failed ({status}): {e}"))?;
+
+        if !body.ok {
+            return Err(anyhow!(
+                "telegram getFile error ({status}): {}",
+                body.description.unwrap_or_else(|| "unknown error".into())
+            ));
+        }
+        body.result
+            .ok_or_else(|| anyhow!("telegram getFile returned empty result"))
+    }
+
+    pub async fn download_file(&self, file_path: &str, dest: &std::path::Path) -> Result<()> {
+        let url = format!("{API_BASE}/file/bot{}/{file_path}", self.token);
+        let resp = self
+            .http
+            .get(&url)
+            .timeout(Duration::from_secs(120))
+            .send()
+            .await
+            .map_err(|e| anyhow!("telegram file download failed: {}", sanitize_error(&e)))?;
+
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "telegram file download returned HTTP {}",
+                resp.status()
+            ));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| anyhow!("telegram file read failed: {}", sanitize_error(&e)))?;
+
+        let tmp = dest.with_extension("part");
+        std::fs::write(&tmp, &bytes)?;
+        std::fs::rename(&tmp, dest)?;
         Ok(())
     }
 }
