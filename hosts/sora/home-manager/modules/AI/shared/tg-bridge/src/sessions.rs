@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::UNIX_EPOCH;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +36,11 @@ pub fn list_recent_sessions(backend: Backend, limit: usize) -> Vec<SessionInfo> 
     };
     match backend {
         Backend::Agy => {
+            let db_path = home.join(".gemini/antigravity-cli/conversation_summaries.db");
+            let from_db = list_agy_sessions_from_db(&db_path, limit);
+            if !from_db.is_empty() {
+                return from_db;
+            }
             let path = home.join(".gemini/antigravity-cli/history.jsonl");
             list_agy_sessions(&path, limit)
         }
@@ -110,6 +116,74 @@ pub fn filter_sessions_by_query(sessions: &mut Vec<SessionInfo>, query: Option<&
 }
 
 #[derive(Deserialize)]
+struct AgySummaryRow {
+    conversation_id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    preview: String,
+    #[serde(default)]
+    workspace_uris: String,
+    #[serde(default)]
+    sort_ts: u64,
+}
+
+fn list_agy_sessions_from_db(db_path: &Path, limit: usize) -> Vec<SessionInfo> {
+    if !db_path.is_file() {
+        return Vec::new();
+    }
+    let sql = format!(
+        "SELECT conversation_id, title, preview, workspace_uris, \
+         COALESCE(CAST(strftime('%s', substr(last_modified_time, 1, 19)) AS INTEGER), 0) AS sort_ts \
+         FROM conversation_summaries \
+         WHERE COALESCE(parent_conversation_id, '') = '' AND COALESCE(killed, 0) = 0 \
+         ORDER BY last_modified_time DESC \
+         LIMIT {limit};"
+    );
+    let Ok(output) = Command::new("sqlite3")
+        .arg("-readonly")
+        .arg("-json")
+        .arg(db_path)
+        .arg(sql)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let Ok(rows) = serde_json::from_slice::<Vec<AgySummaryRow>>(&output.stdout) else {
+        return Vec::new();
+    };
+
+    rows.into_iter()
+        .filter(|r| !r.conversation_id.trim().is_empty())
+        .map(|r| {
+            let label = if !r.title.trim().is_empty() {
+                compact_preview(&r.title, 60)
+            } else {
+                compact_preview(&r.preview, 60)
+            };
+            let workdir = parse_first_workspace_uri(&r.workspace_uris);
+            SessionInfo {
+                id: r.conversation_id,
+                backend: Backend::Agy,
+                workdir,
+                preview: label,
+                sort_ts: r.sort_ts,
+            }
+        })
+        .collect()
+}
+
+fn parse_first_workspace_uri(raw: &str) -> Option<PathBuf> {
+    let uris: Vec<String> = serde_json::from_str(raw).ok()?;
+    let first = uris.into_iter().find(|u| !u.trim().is_empty())?;
+    let path = first.strip_prefix("file://").unwrap_or(&first);
+    Some(PathBuf::from(path))
+}
+
+#[derive(Deserialize)]
 struct AgyHistoryLine {
     #[serde(rename = "conversationId")]
     conversation_id: Option<String>,
@@ -160,7 +234,7 @@ pub fn list_agy_sessions(history_path: &Path, limit: usize) -> Vec<SessionInfo> 
 
 pub fn list_pi_sessions(sessions_root: &Path, limit: usize) -> Vec<SessionInfo> {
     let mut files: Vec<(u64, PathBuf)> = Vec::new();
-    collect_jsonl_files(sessions_root, &mut files);
+    collect_jsonl_files(sessions_root, 0, &mut files);
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
 
     let mut results = Vec::new();
@@ -175,14 +249,18 @@ pub fn list_pi_sessions(sessions_root: &Path, limit: usize) -> Vec<SessionInfo> 
     results
 }
 
-fn collect_jsonl_files(dir: &Path, out: &mut Vec<(u64, PathBuf)>) {
+fn collect_jsonl_files(dir: &Path, depth: usize, out: &mut Vec<(u64, PathBuf)>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_jsonl_files(&path, out);
+            // Pi stores top-level sessions at depth 1 (<root>/<workspace-slug>/*.jsonl);
+            // deeper subdirectories are subagent runs.
+            if depth < 1 {
+                collect_jsonl_files(&path, depth + 1, out);
+            }
         } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
             let mtime = entry
                 .metadata()
@@ -200,9 +278,10 @@ fn parse_pi_session_file(path: &Path, mtime: u64) -> Option<SessionInfo> {
     let file = File::open(path).ok()?;
     let mut id: Option<String> = None;
     let mut workdir: Option<PathBuf> = None;
-    let mut preview: Option<String> = None;
+    let mut session_name: Option<String> = None;
+    let mut first_prompt: Option<String> = None;
 
-    for line in BufReader::new(file).lines().take(30).map_while(Result::ok) {
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
@@ -215,18 +294,25 @@ fn parse_pi_session_file(path: &Path, mtime: u64) -> Option<SessionInfo> {
                     .filter(|s| !s.is_empty())
                     .map(PathBuf::from);
             }
-            Some("message") if preview.is_none() => {
+            Some("session_info") => {
+                if let Some(name) = val
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    session_name = Some(compact_preview(name, 60));
+                }
+            }
+            Some("message") if first_prompt.is_none() => {
                 let msg = val.get("message");
                 if msg.and_then(|m| m.get("role")).and_then(|r| r.as_str()) == Some("user")
                     && let Some(text) = extract_pi_message_text(msg.and_then(|m| m.get("content")))
                 {
-                    preview = Some(compact_preview(&text, 52));
+                    first_prompt = Some(compact_preview(&text, 60));
                 }
             }
             _ => {}
-        }
-        if id.is_some() && preview.is_some() {
-            break;
         }
     }
 
@@ -234,7 +320,9 @@ fn parse_pi_session_file(path: &Path, mtime: u64) -> Option<SessionInfo> {
         id: id?,
         backend: Backend::Pi,
         workdir,
-        preview: preview.unwrap_or_else(|| "(no prompt)".into()),
+        preview: session_name
+            .or(first_prompt)
+            .unwrap_or_else(|| "(no prompt)".into()),
         sort_ts: mtime,
     })
 }
@@ -339,5 +427,33 @@ mod tests {
         filter_sessions_by_query(&mut list, Some("nixconfig"));
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, "aaaa-1111");
+    }
+
+    #[test]
+    fn pi_session_prefers_latest_session_info_name() {
+        let dir = std::env::temp_dir().join(format!("tg-pi-name-{}", uuid::Uuid::new_v4()));
+        let sub = dir.join("--home-rakki--");
+        fs::create_dir_all(&sub).unwrap();
+        let file = sub.join("named.jsonl");
+        fs::write(
+            &file,
+            concat!(
+                r#"{"type":"session","id":"pi-named-1","cwd":"/home/rakki"}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"initial prompt"}]}}"#,
+                "\n",
+                r#"{"type":"session_info","name":"Old Name"}"#,
+                "\n",
+                r#"{"type":"session_info","name":"Telegram Bridge Polish"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let list = list_pi_sessions(&dir, 5);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].preview, "Telegram Bridge Polish");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
