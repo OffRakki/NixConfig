@@ -80,6 +80,16 @@
       sopsFile = ../home-manager/modules/AI/shared/private.yaml;
       owner = "rakki";
     };
+    secrets.telegramBotToken = {
+      sopsFile = ../home-manager/modules/AI/shared/private.yaml;
+      owner = "rakki";
+      mode = "0400";
+    };
+    secrets.telegramChatId = {
+      sopsFile = ../home-manager/modules/AI/shared/private.yaml;
+      owner = "rakki";
+      mode = "0400";
+    };
   };
 
   sops.templates."rclone.conf" = {

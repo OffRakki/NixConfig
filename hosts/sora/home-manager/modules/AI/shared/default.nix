@@ -14,6 +14,8 @@ in {
     ./tg-bridge.nix
   ];
 
+  services.tg-bridge.enable = true;
+
   home.packages = [
     tools.rea
     tools.piWebAccessMcp

@@ -5,6 +5,8 @@ webSearchJson: ENC[AES256_GCM,data:FW+bYCBusCI4ssKtx2BCCR8XSBoCJWQtBP3wF8igsuS5r
 hyperApiKey: ENC[AES256_GCM,data:4gXcdM7Xt4Dsa8o2/2TIwjuOWlsovjg5LWCYbZWLaSYTtzkp/sIcWcgR0Jfm,iv:BZ9a8XB1oBDv3Blw4iEJEPnGxcl9WmcTo7hrFzhoqLw=,tag:gec5LjBFEsoz8xQhXEZ72A==,type:str]
 anthropicApiKey: ENC[AES256_GCM,data:9kij2U4h96kIHauyvA+ORBfBQ1FBGRepVpI67epAHppVlPHP3QNbYeNEoJb98rwuH5/HcgYmJWRRnK7b9OsVfBCT8DnoTbIeI7bwyovOL02NWE7y/To5vj9HIVGTaalHuw5aJ6ASCJ2NOg==,iv:uZpEbzkJ7eZvu67zVx7QBTXLdsjDH0PyF9XUbELbeDc=,tag:wQMkyaFCrFhmRmvI1AL+dw==,type:str]
 auvpApiKey: ENC[AES256_GCM,data:Nj+PXMS6FU7BBKWNlrI0XMPBCQLp+tDTHPI9zvG/g5HoD8AXOYnpfKK1Lz2o4O6goV8h/tTf4Iv4,iv:a1yqisgfo7pd3RynMBT/J59ysY+UsrYsVGfB4hdYOS0=,tag:Tge1x1TDkuN7BLUKcN97ww==,type:str]
+telegramBotToken: ENC[AES256_GCM,data:PFz28FgSqndKqSi6OVb91VNt0U42n+GZ5UcB/OKHj6cPssl2KAshFtmm+IU6sw==,iv:TL/T6QEIIVVyr6EYRsD+pZAUgryrzsCDi4ltcqZkXLw=,tag:aDSV9ASBSdopQXZZXpw0DA==,type:str]
+telegramChatId: ENC[AES256_GCM,data:nqXA3hvAyS84,iv:hh86sXo4jSFsIra0v71uUuNo2RtHDXQizrwnoxwWnvA=,tag:9hR5gXqs4VZDJmwn6HbwYw==,type:str]
 sops:
     age:
         - enc: |
@@ -34,7 +36,7 @@ sops:
             UacEqFoqP/OdKWhD5NLAGfYHbLMEaVdUClJG30hsw44S4CCEcZjlrg==
             -----END AGE ENCRYPTED FILE-----
           recipient: age1hmpkya7l7dlhjfnnhd3z99ct8xpf0ly3wj4xh2g27smyvxmwtptsesnze8
-    lastmodified: "2026-11-21T18:32:35Z"
-    mac: ENC[AES256_GCM,data:j+QPpVIna9yEhBlcndu9AXBWH8d63xWCqAqF6qSlWTmaybn6GPFo9tdNmeHPlfiBE7EDFDp5hfo2wJ3EI+7LNy9psbhZTSBVJRebhKaytscwj//ULPZpkP2AfT1PwelwSCc5nahAmN74bo7Yi58QXVn/iXGnIvrz5YV0x2Q2kss=,iv:9lEmvf0vRhm2UI+VBcvLwYWVjeuzTKmUk+Nc4UwocmY=,tag:bWL6Iiq4/KgByspGdUr9PA==,type:str]
+    lastmodified: "2026-11-25T22:36:14Z"
+    mac: ENC[AES256_GCM,data:Fzm/rnkk9uMaAMGiBEGDkSOmxa7TqpCLqeiPopu2seXbzuSAP0FOHLmJA0NeT+N1gND/KoNqdWd97S2WpA7KfQPdiqMHCQKELRX5vXaV6mKcggUQ7wj4nPvNdOIkvgosVg3bDqiuILVnXOTL/nP184AjB/cllXwAQW1IDknbQJw=,iv:cw/n6NJxQDNjmAZyJ/IAcYcKkhmZPTm1x0OYO0/yxls=,tag:V25M9AyVOfo5qzVfzEtQ2A==,type:str]
     unencrypted_suffix: _unencrypted
-    version: 3.13.1
+    version: 3.13.3
