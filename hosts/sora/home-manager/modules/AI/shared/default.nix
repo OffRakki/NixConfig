@@ -10,6 +10,10 @@
     inherit pkgs inputs ollamaContextLength;
   };
 in {
+  imports = [
+    ./tg-bridge.nix
+  ];
+
   home.packages = [
     tools.rea
     tools.piWebAccessMcp

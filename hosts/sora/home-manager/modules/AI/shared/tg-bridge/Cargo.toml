@@ -1,0 +1,14 @@
+[package]
+name = "tg-bridge"
+version = "0.1.0"
+edition = "2024"
+description = "Long-polling Telegram bridge and notifier for agy and pi"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "process", "signal", "time", "sync"] }
+uuid = { version = "1", features = ["v4"] }

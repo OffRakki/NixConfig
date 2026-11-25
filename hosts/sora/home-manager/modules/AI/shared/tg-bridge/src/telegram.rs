@@ -1,0 +1,257 @@
+use anyhow::{Result, anyhow};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+const API_BASE: &str = "https://api.telegram.org";
+const MAX_CHUNK_CHARS: usize = 4000;
+
+#[derive(Clone)]
+pub struct TelegramClient {
+    http: Client,
+    token: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiResponse<T> {
+    ok: bool,
+    result: Option<T>,
+    description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Update {
+    pub update_id: i64,
+    pub message: Option<Message>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Message {
+    pub chat: Chat,
+    pub from: Option<User>,
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Chat {
+    pub id: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct User {
+    pub id: i64,
+}
+
+#[derive(Serialize)]
+struct GetUpdatesReq {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    offset: Option<i64>,
+    timeout: u64,
+    allowed_updates: [&'static str; 1],
+}
+
+#[derive(Serialize)]
+struct SendMessageReq<'a> {
+    chat_id: i64,
+    text: &'a str,
+    disable_notification: bool,
+}
+
+#[derive(Serialize)]
+struct SendChatActionReq<'a> {
+    chat_id: i64,
+    action: &'a str,
+}
+
+impl TelegramClient {
+    pub fn new(token: String) -> Result<Self> {
+        let http = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(45))
+            .build()?;
+        Ok(Self { http, token })
+    }
+
+    fn endpoint(&self, method: &str) -> String {
+        format!("{API_BASE}/bot{}/{method}", self.token)
+    }
+
+    pub async fn get_updates(&self, offset: Option<i64>, timeout_secs: u64) -> Result<Vec<Update>> {
+        let req = GetUpdatesReq {
+            offset,
+            timeout: timeout_secs,
+            allowed_updates: ["message"],
+        };
+        let resp = self
+            .http
+            .post(self.endpoint("getUpdates"))
+            .json(&req)
+            .send()
+            .await
+            .map_err(|e| anyhow!("telegram getUpdates request failed: {}", sanitize_error(&e)))?;
+
+        let status = resp.status();
+        let body: ApiResponse<Vec<Update>> = resp
+            .json()
+            .await
+            .map_err(|e| anyhow!("telegram getUpdates decode failed ({status}): {e}"))?;
+
+        if !body.ok {
+            return Err(anyhow!(
+                "telegram getUpdates error ({status}): {}",
+                body.description.unwrap_or_else(|| "unknown error".into())
+            ));
+        }
+        Ok(body.result.unwrap_or_default())
+    }
+
+    pub async fn send_message(&self, chat_id: i64, text: &str, silent: bool) -> Result<()> {
+        let chunks = split_message(text, MAX_CHUNK_CHARS);
+        for chunk in chunks {
+            let req = SendMessageReq {
+                chat_id,
+                text: &chunk,
+                disable_notification: silent,
+            };
+            let resp = self
+                .http
+                .post(self.endpoint("sendMessage"))
+                .json(&req)
+                .send()
+                .await
+                .map_err(|e| {
+                    anyhow!(
+                        "telegram sendMessage request failed: {}",
+                        sanitize_error(&e)
+                    )
+                })?;
+
+            let status = resp.status();
+            let body: ApiResponse<serde_json::Value> = resp
+                .json()
+                .await
+                .map_err(|e| anyhow!("telegram sendMessage decode failed ({status}): {e}"))?;
+
+            if !body.ok {
+                return Err(anyhow!(
+                    "telegram sendMessage error ({status}): {}",
+                    body.description.unwrap_or_else(|| "unknown error".into())
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn send_typing(&self, chat_id: i64) -> Result<()> {
+        let req = SendChatActionReq {
+            chat_id,
+            action: "typing",
+        };
+        let _ = self
+            .http
+            .post(self.endpoint("sendChatAction"))
+            .json(&req)
+            .send()
+            .await
+            .map_err(|e| anyhow!("telegram sendChatAction failed: {}", sanitize_error(&e)))?;
+        Ok(())
+    }
+}
+
+/// Strip URLs from reqwest errors so the bot token is never leaked to logs.
+fn sanitize_error(err: &reqwest::Error) -> String {
+    let mut parts = Vec::new();
+    if err.is_timeout() {
+        parts.push("timeout");
+    }
+    if err.is_connect() {
+        parts.push("connect");
+    }
+    if err.is_request() {
+        parts.push("request");
+    }
+    if err.is_body() {
+        parts.push("body");
+    }
+    if err.is_decode() {
+        parts.push("decode");
+    }
+    if let Some(status) = err.status() {
+        return format!("HTTP {status} ({})", parts.join(", "));
+    }
+    if parts.is_empty() {
+        "network error".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
+pub fn split_message(text: &str, max_chars: usize) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return vec!["(empty response)".into()];
+    }
+    if trimmed.chars().count() <= max_chars {
+        return vec![trimmed.to_string()];
+    }
+
+    let mut chunks = Vec::new();
+    let mut remaining = trimmed;
+
+    while !remaining.is_empty() {
+        if remaining.chars().count() <= max_chars {
+            chunks.push(remaining.to_string());
+            break;
+        }
+
+        let cutoff_byte = remaining
+            .char_indices()
+            .nth(max_chars)
+            .map(|(idx, _)| idx)
+            .unwrap_or(remaining.len());
+
+        let window = &remaining[..cutoff_byte];
+        let split_at = window
+            .rfind('\n')
+            .filter(|&pos| pos > cutoff_byte / 2)
+            .or_else(|| window.rfind(' ').filter(|&pos| pos > cutoff_byte / 2))
+            .unwrap_or(cutoff_byte);
+
+        let piece = remaining[..split_at].trim_end();
+        if !piece.is_empty() {
+            chunks.push(piece.to_string());
+        }
+        remaining = remaining[split_at..].trim_start();
+    }
+
+    if chunks.is_empty() {
+        vec!["(empty response)".into()]
+    } else {
+        chunks
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_message_handles_empty_and_short() {
+        assert_eq!(split_message("   ", 10), vec!["(empty response)"]);
+        assert_eq!(split_message("hello", 10), vec!["hello"]);
+    }
+
+    #[test]
+    fn split_message_prefers_newlines_and_respects_unicode() {
+        let text = "line one\nline two\nline three";
+        let chunks = split_message(text, 18);
+        assert_eq!(chunks, vec!["line one\nline two", "line three"]);
+
+        let unicode = "é".repeat(25);
+        let chunks = split_message(&unicode, 10);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].chars().count(), 10);
+        assert_eq!(chunks[1].chars().count(), 10);
+        assert_eq!(chunks[2].chars().count(), 5);
+    }
+}
