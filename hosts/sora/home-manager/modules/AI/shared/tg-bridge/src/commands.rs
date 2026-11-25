@@ -8,6 +8,7 @@ pub enum Command {
     Status,
     Backend(Option<String>),
     Resume(Option<String>),
+    Fav,
     New,
     Cd(Option<String>),
     Cancel,
@@ -36,6 +37,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
         "/status" => Command::Status,
         "/backend" => Command::Backend(arg),
         "/resume" | "/sessions" | "/switch" => Command::Resume(arg),
+        "/fav" | "/favorite" | "/star" => Command::Fav,
         "/new" => Command::New,
         "/cd" => Command::Cd(arg),
         "/cancel" => Command::Cancel,
@@ -46,7 +48,8 @@ pub fn parse_command(text: &str) -> Option<Command> {
 pub fn help_text() -> &'static str {
     "Commands:\n\
      /status - show backend, session, workdir, and state\n\
-     /resume [#|id] - pick or switch to a recent session (aliases: /sessions, /switch)\n\
+     /resume [query|#|id] - browse Agy/Pi/Favs tabs, search, or resume a session\n\
+     /fav - star or unstar the current active session\n\
      /backend [agy|pi] - show or switch AI backend\n\
      /new - start a fresh conversation/session for the active backend\n\
      /cd <path> - change working directory\n\

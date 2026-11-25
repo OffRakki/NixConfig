@@ -1,6 +1,6 @@
-use crate::state::Backend;
+use crate::state::{Backend, BridgeState};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -43,6 +43,70 @@ pub fn list_recent_sessions(backend: Backend, limit: usize) -> Vec<SessionInfo> 
             list_pi_sessions(&dir, limit)
         }
     }
+}
+
+pub fn search_sessions(backend: Backend, query: Option<&str>, limit: usize) -> Vec<SessionInfo> {
+    let scan_limit = if query.is_some() { 200 } else { limit };
+    let mut sessions = list_recent_sessions(backend, scan_limit);
+    filter_sessions_by_query(&mut sessions, query);
+    sessions.truncate(limit);
+    sessions
+}
+
+pub fn list_favorite_sessions(
+    favorites: &BTreeSet<String>,
+    query: Option<&str>,
+) -> Vec<SessionInfo> {
+    if favorites.is_empty() {
+        return Vec::new();
+    }
+    let mut all = list_recent_sessions(Backend::Agy, 200);
+    all.extend(list_recent_sessions(Backend::Pi, 200));
+
+    let mut matched: Vec<SessionInfo> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for info in all {
+        let key = BridgeState::fav_key(info.backend, &info.id);
+        if favorites.contains(&key) {
+            seen.insert(key);
+            matched.push(info);
+        }
+    }
+
+    // Keep starred sessions visible even if they aged out of the recent scan.
+    for key in favorites {
+        if seen.contains(key) {
+            continue;
+        }
+        if let Some((b_str, id)) = key.split_once(':')
+            && let Some(backend) = Backend::parse(b_str)
+        {
+            matched.push(SessionInfo {
+                id: id.to_string(),
+                backend,
+                workdir: None,
+                preview: "(saved favorite)".into(),
+                sort_ts: 0,
+            });
+        }
+    }
+
+    filter_sessions_by_query(&mut matched, query);
+    matched.sort_by_key(|s| std::cmp::Reverse(s.sort_ts));
+    matched
+}
+
+pub fn filter_sessions_by_query(sessions: &mut Vec<SessionInfo>, query: Option<&str>) {
+    let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let needle = q.to_ascii_lowercase();
+    sessions.retain(|s| {
+        s.preview.to_ascii_lowercase().contains(&needle)
+            || s.workspace_label().to_ascii_lowercase().contains(&needle)
+            || s.id.to_ascii_lowercase().contains(&needle)
+            || s.backend.to_string().contains(&needle)
+    });
 }
 
 #[derive(Deserialize)]
@@ -251,5 +315,29 @@ mod tests {
         assert_eq!(list[0].preview, "fix the build please");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filter_sessions_by_query_matches_preview_workspace_and_id() {
+        let mut list = vec![
+            SessionInfo {
+                id: "aaaa-1111".into(),
+                backend: Backend::Agy,
+                workdir: Some(PathBuf::from("/home/rakki/Projects/NixConfig")),
+                preview: "telegram bridge setup".into(),
+                sort_ts: 20,
+            },
+            SessionInfo {
+                id: "bbbb-2222".into(),
+                backend: Backend::Pi,
+                workdir: Some(PathBuf::from("/home/rakki/Projects/BambuLab")),
+                preview: "chess piece dimensions".into(),
+                sort_ts: 10,
+            },
+        ];
+
+        filter_sessions_by_query(&mut list, Some("nixconfig"));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "aaaa-1111");
     }
 }

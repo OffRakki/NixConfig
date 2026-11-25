@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -43,6 +44,8 @@ pub struct BridgeState {
     pub workdir: PathBuf,
     #[serde(default)]
     pub last_update_id: Option<i64>,
+    #[serde(default)]
+    pub favorites: BTreeSet<String>,
 }
 
 fn default_workdir() -> PathBuf {
@@ -61,6 +64,7 @@ impl Default for BridgeState {
             pi_session_id: None,
             workdir: default_workdir(),
             last_update_id: None,
+            favorites: BTreeSet::new(),
         }
     }
 }
@@ -92,7 +96,11 @@ impl BridgeState {
     }
 
     pub fn active_session(&self) -> Option<&str> {
-        match self.backend {
+        self.session_for(self.backend)
+    }
+
+    pub fn session_for(&self, backend: Backend) -> Option<&str> {
+        match backend {
             Backend::Agy => self.agy_conversation_id.as_deref(),
             Backend::Pi => self.pi_session_id.as_deref(),
         }
@@ -102,6 +110,21 @@ impl BridgeState {
         match self.backend {
             Backend::Agy => self.agy_conversation_id = None,
             Backend::Pi => self.pi_session_id = None,
+        }
+    }
+
+    pub fn fav_key(backend: Backend, id: &str) -> String {
+        format!("{backend}:{id}")
+    }
+
+    pub fn toggle_favorite(&mut self, backend: Backend, id: &str) -> bool {
+        let key = Self::fav_key(backend, id);
+        if self.favorites.contains(&key) {
+            self.favorites.remove(&key);
+            false
+        } else {
+            self.favorites.insert(key);
+            true
         }
     }
 }
@@ -123,19 +146,37 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tg-bridge-test-{}", uuid::Uuid::new_v4()));
         let path = dir.join("state.json");
 
-        let state = BridgeState {
+        let mut state = BridgeState {
             backend: Backend::Agy,
             agy_conversation_id: Some("conv-123".into()),
             pi_session_id: Some("sess-456".into()),
             workdir: PathBuf::from("/tmp"),
             last_update_id: Some(99),
+            favorites: BTreeSet::new(),
         };
+        assert!(state.toggle_favorite(Backend::Agy, "conv-123"));
+        assert!(
+            state
+                .favorites
+                .contains(&BridgeState::fav_key(Backend::Agy, "conv-123"))
+        );
         state.save(&path).expect("save state");
 
         let mut loaded = BridgeState::load(&path).expect("load state");
         assert_eq!(loaded.backend, Backend::Agy);
         assert_eq!(loaded.active_session(), Some("conv-123"));
         assert_eq!(loaded.last_update_id, Some(99));
+        assert!(
+            loaded
+                .favorites
+                .contains(&BridgeState::fav_key(Backend::Agy, "conv-123"))
+        );
+        assert!(!loaded.toggle_favorite(Backend::Agy, "conv-123"));
+        assert!(
+            !loaded
+                .favorites
+                .contains(&BridgeState::fav_key(Backend::Agy, "conv-123"))
+        );
 
         loaded.reset_active_session();
         assert_eq!(loaded.active_session(), None);

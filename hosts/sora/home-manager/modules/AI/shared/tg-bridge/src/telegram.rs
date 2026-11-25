@@ -36,6 +36,7 @@ pub struct CallbackQuery {
 
 #[derive(Debug, Deserialize)]
 pub struct Message {
+    pub message_id: i64,
     pub chat: Chat,
     pub from: Option<User>,
     pub text: Option<String>,
@@ -266,6 +267,56 @@ impl TelegramClient {
                     sanitize_error(&e)
                 )
             })?;
+        Ok(())
+    }
+
+    pub async fn edit_message_text(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        text: &str,
+        keyboard: &InlineKeyboardMarkup,
+    ) -> Result<()> {
+        #[derive(Serialize)]
+        struct EditMessageReq<'a> {
+            chat_id: i64,
+            message_id: i64,
+            text: &'a str,
+            reply_markup: &'a InlineKeyboardMarkup,
+        }
+        let req = EditMessageReq {
+            chat_id,
+            message_id,
+            text,
+            reply_markup: keyboard,
+        };
+        let resp = self
+            .http
+            .post(self.endpoint("editMessageText"))
+            .json(&req)
+            .send()
+            .await
+            .map_err(|e| {
+                anyhow!(
+                    "telegram editMessageText request failed: {}",
+                    sanitize_error(&e)
+                )
+            })?;
+
+        let status = resp.status();
+        let body: ApiResponse<serde_json::Value> = resp
+            .json()
+            .await
+            .map_err(|e| anyhow!("telegram editMessageText decode failed ({status}): {e}"))?;
+
+        if !body.ok {
+            let desc = body.description.unwrap_or_else(|| "unknown error".into());
+            // Re-tapping the currently active tab returns "message is not modified"; ignore it.
+            if desc.contains("message is not modified") {
+                return Ok(());
+            }
+            return Err(anyhow!("telegram editMessageText error ({status}): {desc}"));
+        }
         Ok(())
     }
 

@@ -12,7 +12,7 @@ use commands::{Command, format_status, handle_backend, handle_cd, help_text, par
 use media::{
     Attachment, build_media_prompt, download_attachment, extract_attachment, transcribe_audio,
 };
-use sessions::{SessionInfo, list_recent_sessions};
+use sessions::{SessionInfo, list_favorite_sessions, list_recent_sessions, search_sessions};
 use state::{Backend, BridgeState};
 use std::fs;
 use std::io::Read;
@@ -91,6 +91,7 @@ struct AppContext {
     state_path: PathBuf,
     state: Mutex<BridgeState>,
     active_task: Mutex<Option<ActiveTask>>,
+    resume_query: Mutex<Option<String>>,
     runner: RunnerConfig,
     started_at: Instant,
 }
@@ -121,6 +122,7 @@ async fn main() -> Result<()> {
                 state_path,
                 state: Mutex::new(initial_state),
                 active_task: Mutex::new(None),
+                resume_query: Mutex::new(None),
                 runner: RunnerConfig { agy_bin, pi_bin },
                 started_at: Instant::now(),
             });
@@ -221,6 +223,27 @@ async fn handle_message(ctx: Arc<AppContext>, text: String) {
             Command::Resume(arg) => {
                 handle_resume(Arc::clone(&ctx), arg.as_deref()).await;
                 return;
+            }
+            Command::Fav => {
+                let mut st = ctx.state.lock().await;
+                let backend = st.backend;
+                match st.active_session().map(str::to_string) {
+                    Some(id) => {
+                        let starred = st.toggle_favorite(backend, &id);
+                        if let Err(e) = st.save(&ctx.state_path) {
+                            eprintln!("tg-bridge: failed to save state: {e}");
+                        }
+                        let short = id.get(..8).unwrap_or(&id);
+                        if starred {
+                            format!("★ Favorited {backend} session {short}.")
+                        } else {
+                            format!("☆ Removed {backend} session {short} from favorites.")
+                        }
+                    }
+                    None => format!(
+                        "No active {backend} session yet. Send a prompt or /resume one first."
+                    ),
+                }
             }
             Command::New => {
                 let mut st = ctx.state.lock().await;
@@ -451,99 +474,298 @@ async fn spawn_prompt_task(ctx: Arc<AppContext>, text: String) {
     });
 }
 
+const RESUME_PAGE_SIZE: usize = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResumeTab {
+    Agy,
+    Pi,
+    Fav,
+}
+
+impl ResumeTab {
+    fn from_backend(b: Backend) -> Self {
+        match b {
+            Backend::Agy => Self::Agy,
+            Backend::Pi => Self::Pi,
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "agy" => Some(Self::Agy),
+            "pi" => Some(Self::Pi),
+            "fav" => Some(Self::Fav),
+            _ => None,
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::Agy => "agy",
+            Self::Pi => "pi",
+            Self::Fav => "fav",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Agy => "Agy",
+            Self::Pi => "Pi",
+            Self::Fav => "★ Favs",
+        }
+    }
+}
+
 async fn handle_resume(ctx: Arc<AppContext>, arg: Option<&str>) {
-    let (backend, active_id) = {
-        let st = ctx.state.lock().await;
-        (st.backend, st.active_session().map(str::to_string))
-    };
+    let backend = { ctx.state.lock().await.backend };
 
-    let sessions = list_recent_sessions(backend, 8);
+    if let Some(raw_arg) = arg {
+        let trimmed = raw_arg.trim();
 
-    if let Some(query) = arg {
-        let chosen = if let Ok(idx) = query.parse::<usize>() {
-            idx.checked_sub(1).and_then(|i| sessions.get(i))
-        } else {
-            sessions.iter().find(|s| s.id.starts_with(query))
-        };
-
-        let reply = match chosen {
-            Some(info) => apply_session_selection(&ctx, info).await,
-            None => {
-                // Allow resuming an arbitrary full ID even if older than the top 8.
-                if query.len() >= 8 && query.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-                {
-                    let manual = SessionInfo {
-                        id: query.to_string(),
-                        backend,
-                        workdir: None,
-                        preview: String::new(),
-                        sort_ts: 0,
-                    };
-                    apply_session_selection(&ctx, &manual).await
-                } else {
-                    format!(
-                        "No recent {backend} session matched '{query}'. Send /resume to list recent sessions."
-                    )
-                }
+        // Explicit tab shortcuts: `/resume agy`, `/resume pi`, `/resume fav`
+        if let Some(tab) = ResumeTab::parse(&trimmed.to_ascii_lowercase()) {
+            *ctx.resume_query.lock().await = None;
+            let (text, keyboard) = render_resume_view(&ctx, tab, 0).await;
+            if let Err(e) = ctx
+                .tg
+                .send_message_with_keyboard(ctx.allowed_id, &text, &keyboard)
+                .await
+            {
+                eprintln!("tg-bridge: failed to send /resume tab: {e}");
             }
-        };
-        if let Err(e) = ctx.tg.send_message(ctx.allowed_id, &reply, false).await {
-            eprintln!("tg-bridge: failed to send /resume reply: {e}");
+            return;
+        }
+
+        // Direct numeric pick from active backend's recent list
+        if let Ok(idx) = trimmed.parse::<usize>() {
+            let sessions = list_recent_sessions(backend, 20);
+            let reply = match idx.checked_sub(1).and_then(|i| sessions.get(i)) {
+                Some(info) => apply_session_selection(&ctx, info).await,
+                None => format!("No {backend} session #{idx}. Send /resume to browse sessions."),
+            };
+            if let Err(e) = ctx.tg.send_message(ctx.allowed_id, &reply, false).await {
+                eprintln!("tg-bridge: failed to send /resume reply: {e}");
+            }
+            return;
+        }
+
+        // Explicit search prefix (`/resume search <q>` or `/resume ? <q>`)
+        let explicit_search = trimmed
+            .strip_prefix("search ")
+            .or_else(|| trimmed.strip_prefix("? "))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        // Direct ID prefix pick if not an explicit search and matches a known session ID
+        if explicit_search.is_none()
+            && trimmed.len() >= 6
+            && trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            let mut pool = list_recent_sessions(backend, 50);
+            let other = match backend {
+                Backend::Agy => Backend::Pi,
+                Backend::Pi => Backend::Agy,
+            };
+            pool.extend(list_recent_sessions(other, 50));
+            if let Some(found) = pool.iter().find(|s| s.id.starts_with(trimmed)) {
+                let reply = apply_session_selection(&ctx, found).await;
+                if let Err(e) = ctx.tg.send_message(ctx.allowed_id, &reply, false).await {
+                    eprintln!("tg-bridge: failed to send /resume reply: {e}");
+                }
+                return;
+            }
+        }
+
+        // Otherwise treat argument as a search query across tabs
+        let query = explicit_search.unwrap_or(trimmed).to_string();
+        *ctx.resume_query.lock().await = Some(query.clone());
+
+        let mut tab = ResumeTab::from_backend(backend);
+        if search_sessions(backend, Some(&query), 1).is_empty() {
+            let other = match backend {
+                Backend::Agy => Backend::Pi,
+                Backend::Pi => Backend::Agy,
+            };
+            if !search_sessions(other, Some(&query), 1).is_empty() {
+                tab = ResumeTab::from_backend(other);
+            }
+        }
+
+        let (text, keyboard) = render_resume_view(&ctx, tab, 0).await;
+        if let Err(e) = ctx
+            .tg
+            .send_message_with_keyboard(ctx.allowed_id, &text, &keyboard)
+            .await
+        {
+            eprintln!("tg-bridge: failed to send /resume search: {e}");
         }
         return;
     }
 
-    if sessions.is_empty() {
-        let _ = ctx
-            .tg
-            .send_message(
-                ctx.allowed_id,
-                &format!("No recent {backend} sessions found."),
-                false,
-            )
-            .await;
-        return;
-    }
-
-    let mut lines = vec![format!(
-        "Recent {backend} sessions (tap a button or send /resume <# or id>):"
-    )];
-    let mut buttons: Vec<InlineKeyboardButton> = Vec::new();
-    for (idx, info) in sessions.iter().enumerate() {
-        let n = idx + 1;
-        let marker = if active_id.as_deref() == Some(info.id.as_str()) {
-            " *"
-        } else {
-            ""
-        };
-        lines.push(format!(
-            "{n}.{marker} [{}] {} ({})",
-            info.workspace_label(),
-            info.preview,
-            info.short_id()
-        ));
-        buttons.push(InlineKeyboardButton {
-            text: format!("{n}{marker}"),
-            callback_data: format!("resume:{backend}:{}", info.id),
-        });
-    }
-
-    let mut rows: Vec<Vec<InlineKeyboardButton>> = buttons.chunks(4).map(|c| c.to_vec()).collect();
-    rows.push(vec![InlineKeyboardButton {
-        text: "New session".into(),
-        callback_data: format!("resume:{backend}:new"),
-    }]);
-
-    let keyboard = InlineKeyboardMarkup {
-        inline_keyboard: rows,
-    };
+    *ctx.resume_query.lock().await = None;
+    let tab = ResumeTab::from_backend(backend);
+    let (text, keyboard) = render_resume_view(&ctx, tab, 0).await;
     if let Err(e) = ctx
         .tg
-        .send_message_with_keyboard(ctx.allowed_id, &lines.join("\n"), &keyboard)
+        .send_message_with_keyboard(ctx.allowed_id, &text, &keyboard)
         .await
     {
         eprintln!("tg-bridge: failed to send /resume keyboard: {e}");
     }
+}
+
+async fn render_resume_view(
+    ctx: &AppContext,
+    tab: ResumeTab,
+    page: usize,
+) -> (String, InlineKeyboardMarkup) {
+    let query = ctx.resume_query.lock().await.clone();
+    let (agy_active, pi_active, favorites) = {
+        let st = ctx.state.lock().await;
+        (
+            st.agy_conversation_id.clone(),
+            st.pi_session_id.clone(),
+            st.favorites.clone(),
+        )
+    };
+
+    let all_sessions = match tab {
+        ResumeTab::Agy => search_sessions(Backend::Agy, query.as_deref(), 60),
+        ResumeTab::Pi => search_sessions(Backend::Pi, query.as_deref(), 60),
+        ResumeTab::Fav => list_favorite_sessions(&favorites, query.as_deref()),
+    };
+
+    let total = all_sessions.len();
+    let total_pages = total.div_ceil(RESUME_PAGE_SIZE).max(1);
+    let page = page.min(total_pages - 1);
+    let start = page * RESUME_PAGE_SIZE;
+    let slice = &all_sessions[start..(start + RESUME_PAGE_SIZE).min(total)];
+
+    let mut header = format!("Sessions — {}", tab.title());
+    if let Some(q) = &query {
+        header.push_str(&format!(" (search: \"{q}\")"));
+    }
+    if total_pages > 1 {
+        header.push_str(&format!(" [{}/{}]", page + 1, total_pages));
+    }
+
+    let mut lines = vec![header];
+    let mut pick_buttons: Vec<InlineKeyboardButton> = Vec::new();
+    let mut fav_buttons: Vec<InlineKeyboardButton> = Vec::new();
+
+    if slice.is_empty() {
+        let empty_msg = match (&query, tab) {
+            (Some(q), _) => format!("No {} sessions matching \"{q}\".", tab.title()),
+            (None, ResumeTab::Fav) => {
+                "No favorite sessions yet. Tap ☆ next to any session or send /fav.".into()
+            }
+            (None, _) => format!("No recent {} sessions found.", tab.title()),
+        };
+        lines.push(empty_msg);
+    } else {
+        for (i, info) in slice.iter().enumerate() {
+            let n = i + 1;
+            let is_active = match info.backend {
+                Backend::Agy => agy_active.as_deref() == Some(info.id.as_str()),
+                Backend::Pi => pi_active.as_deref() == Some(info.id.as_str()),
+            };
+            let is_fav = favorites.contains(&BridgeState::fav_key(info.backend, &info.id));
+            let active_mark = if is_active { "*" } else { "" };
+            let star_mark = if is_fav { "★" } else { "" };
+            let backend_tag = if tab == ResumeTab::Fav {
+                format!("{}:", info.backend)
+            } else {
+                String::new()
+            };
+
+            lines.push(format!(
+                "{n}.{active_mark}{star_mark} [{backend_tag}{}] {} ({})",
+                info.workspace_label(),
+                info.preview,
+                info.short_id()
+            ));
+
+            pick_buttons.push(InlineKeyboardButton {
+                text: format!("{n}{active_mark}"),
+                callback_data: format!("pick:{}:{}", info.backend, info.id),
+            });
+            fav_buttons.push(InlineKeyboardButton {
+                text: format!("{}{n}", if is_fav { "★" } else { "☆" }),
+                callback_data: format!("fav:{}:{}:{}:{}", info.backend, info.id, tab.code(), page),
+            });
+        }
+    }
+
+    if query.is_none() {
+        lines.push("Tip: /resume <keyword> to search".into());
+    }
+
+    let mut rows: Vec<Vec<InlineKeyboardButton>> = Vec::new();
+
+    // Row 1: Agy / Pi / ★ Favs tabs
+    let tab_btn = |t: ResumeTab| InlineKeyboardButton {
+        text: if t == tab {
+            format!("• {} •", t.title())
+        } else {
+            t.title().into()
+        },
+        callback_data: format!("tab:{}", t.code()),
+    };
+    rows.push(vec![
+        tab_btn(ResumeTab::Agy),
+        tab_btn(ResumeTab::Pi),
+        tab_btn(ResumeTab::Fav),
+    ]);
+
+    // Session resume buttons + favorite toggle buttons
+    if !pick_buttons.is_empty() {
+        rows.push(pick_buttons);
+        rows.push(fav_buttons);
+    }
+
+    // Navigation & actions row
+    let mut nav_row: Vec<InlineKeyboardButton> = Vec::new();
+    if page > 0 {
+        nav_row.push(InlineKeyboardButton {
+            text: "« Prev".into(),
+            callback_data: format!("pg:{}:{}", tab.code(), page - 1),
+        });
+    }
+    if page + 1 < total_pages {
+        nav_row.push(InlineKeyboardButton {
+            text: "Next »".into(),
+            callback_data: format!("pg:{}:{}", tab.code(), page + 1),
+        });
+    }
+    if query.is_some() {
+        nav_row.push(InlineKeyboardButton {
+            text: "✕ Clear search".into(),
+            callback_data: format!("clr:{}", tab.code()),
+        });
+    }
+    if let Some(new_backend) = match tab {
+        ResumeTab::Agy => Some(Backend::Agy),
+        ResumeTab::Pi => Some(Backend::Pi),
+        ResumeTab::Fav => None,
+    } {
+        nav_row.push(InlineKeyboardButton {
+            text: format!("+ New {new_backend}"),
+            callback_data: format!("new:{new_backend}"),
+        });
+    }
+    if !nav_row.is_empty() {
+        rows.push(nav_row);
+    }
+
+    (
+        lines.join("\n"),
+        InlineKeyboardMarkup {
+            inline_keyboard: rows,
+        },
+    )
 }
 
 async fn handle_callback_query(ctx: Arc<AppContext>, cq: CallbackQuery) {
@@ -561,8 +783,108 @@ async fn handle_callback_query(ctx: Arc<AppContext>, cq: CallbackQuery) {
         let _ = ctx.tg.answer_callback_query(&cq.id, None).await;
         return;
     };
+    let msg_id = cq.message.as_ref().map(|m| m.message_id);
 
-    let Some(rest) = data.strip_prefix("resume:") else {
+    // Tab switch: `tab:<agy|pi|fav>`
+    if let Some(code) = data.strip_prefix("tab:") {
+        if let Some(tab) = ResumeTab::parse(code) {
+            let (text, keyboard) = render_resume_view(&ctx, tab, 0).await;
+            update_resume_message(&ctx, msg_id, &text, &keyboard).await;
+            let _ = ctx.tg.answer_callback_query(&cq.id, None).await;
+        }
+        return;
+    }
+
+    // Pagination: `pg:<tab>:<page>`
+    if let Some(rest) = data.strip_prefix("pg:") {
+        let mut parts = rest.splitn(2, ':');
+        if let (Some(tab), Some(page)) = (
+            parts.next().and_then(ResumeTab::parse),
+            parts.next().and_then(|p| p.parse::<usize>().ok()),
+        ) {
+            let (text, keyboard) = render_resume_view(&ctx, tab, page).await;
+            update_resume_message(&ctx, msg_id, &text, &keyboard).await;
+            let _ = ctx.tg.answer_callback_query(&cq.id, None).await;
+        }
+        return;
+    }
+
+    // Clear search: `clr:<tab>`
+    if let Some(code) = data.strip_prefix("clr:") {
+        if let Some(tab) = ResumeTab::parse(code) {
+            *ctx.resume_query.lock().await = None;
+            let (text, keyboard) = render_resume_view(&ctx, tab, 0).await;
+            update_resume_message(&ctx, msg_id, &text, &keyboard).await;
+            let _ = ctx
+                .tg
+                .answer_callback_query(&cq.id, Some("Search cleared"))
+                .await;
+        }
+        return;
+    }
+
+    // Toggle favorite: `fav:<backend>:<id>:<tab>:<page>`
+    if let Some(rest) = data.strip_prefix("fav:") {
+        let parts: Vec<&str> = rest.splitn(4, ':').collect();
+        if parts.len() == 4
+            && let (Some(backend), id, Some(tab), Ok(page)) = (
+                Backend::parse(parts[0]),
+                parts[1],
+                ResumeTab::parse(parts[2]),
+                parts[3].parse::<usize>(),
+            )
+        {
+            let starred = {
+                let mut st = ctx.state.lock().await;
+                let s = st.toggle_favorite(backend, id);
+                if let Err(e) = st.save(&ctx.state_path) {
+                    eprintln!("tg-bridge: failed to save state: {e}");
+                }
+                s
+            };
+            let (text, keyboard) = render_resume_view(&ctx, tab, page).await;
+            update_resume_message(&ctx, msg_id, &text, &keyboard).await;
+            let toast = if starred {
+                "★ Favorited"
+            } else {
+                "☆ Unfavorited"
+            };
+            let _ = ctx.tg.answer_callback_query(&cq.id, Some(toast)).await;
+        }
+        return;
+    }
+
+    // New session: `new:<backend>`
+    if let Some(code) = data.strip_prefix("new:") {
+        if let Some(backend) = Backend::parse(code) {
+            let mut st = ctx.state.lock().await;
+            st.backend = backend;
+            st.reset_active_session();
+            if let Err(e) = st.save(&ctx.state_path) {
+                eprintln!("tg-bridge: failed to save state: {e}");
+            }
+            drop(st);
+            let _ = ctx
+                .tg
+                .answer_callback_query(&cq.id, Some("Fresh session"))
+                .await;
+            let _ = ctx
+                .tg
+                .send_message(
+                    ctx.allowed_id,
+                    &format!("Started fresh {backend} session."),
+                    false,
+                )
+                .await;
+        }
+        return;
+    }
+
+    // Resume session: `pick:<backend>:<id>` (plus legacy `resume:<backend>:<id>`)
+    let pick_rest = data
+        .strip_prefix("pick:")
+        .or_else(|| data.strip_prefix("resume:"));
+    let Some(rest) = pick_rest else {
         let _ = ctx.tg.answer_callback_query(&cq.id, None).await;
         return;
     };
@@ -589,7 +911,7 @@ async fn handle_callback_query(ctx: Arc<AppContext>, cq: CallbackQuery) {
         }
         format!("Started fresh {backend} session.")
     } else {
-        let found = list_recent_sessions(backend, 20)
+        let found = list_recent_sessions(backend, 200)
             .into_iter()
             .find(|s| s.id == target)
             .unwrap_or(SessionInfo {
@@ -605,6 +927,29 @@ async fn handle_callback_query(ctx: Arc<AppContext>, cq: CallbackQuery) {
     let _ = ctx.tg.answer_callback_query(&cq.id, Some("Switched")).await;
     if let Err(e) = ctx.tg.send_message(ctx.allowed_id, &reply, false).await {
         eprintln!("tg-bridge: failed to send callback confirmation: {e}");
+    }
+}
+
+async fn update_resume_message(
+    ctx: &AppContext,
+    msg_id: Option<i64>,
+    text: &str,
+    keyboard: &InlineKeyboardMarkup,
+) {
+    let res = match msg_id {
+        Some(id) => {
+            ctx.tg
+                .edit_message_text(ctx.allowed_id, id, text, keyboard)
+                .await
+        }
+        None => {
+            ctx.tg
+                .send_message_with_keyboard(ctx.allowed_id, text, keyboard)
+                .await
+        }
+    };
+    if let Err(e) = res {
+        eprintln!("tg-bridge: failed to update /resume view: {e}");
     }
 }
 
