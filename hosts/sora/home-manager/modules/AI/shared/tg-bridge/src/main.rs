@@ -85,12 +85,19 @@ struct ActiveTask {
     cancel_tx: Option<oneshot::Sender<()>>,
 }
 
+struct PendingInput {
+    prompt_chunk: String,
+    media_group_id: Option<String>,
+}
+
 struct AppContext {
     tg: TelegramClient,
     allowed_id: i64,
     state_path: PathBuf,
     state: Mutex<BridgeState>,
     active_task: Mutex<Option<ActiveTask>>,
+    pending_inputs: Mutex<Vec<PendingInput>>,
+    debounce_gen: Mutex<u64>,
     resume_query: Mutex<Option<String>>,
     runner: RunnerConfig,
     started_at: Instant,
@@ -122,6 +129,8 @@ async fn main() -> Result<()> {
                 state_path,
                 state: Mutex::new(initial_state),
                 active_task: Mutex::new(None),
+                pending_inputs: Mutex::new(Vec::new()),
+                debounce_gen: Mutex::new(0),
                 resume_query: Mutex::new(None),
                 runner: RunnerConfig { agy_bin, pi_bin },
                 started_at: Instant::now(),
@@ -136,6 +145,22 @@ async fn serve_loop(ctx: Arc<AppContext>) -> Result<()> {
         "tg-bridge: listening via long polling (allowlisted id {})",
         ctx.allowed_id
     );
+    if let Err(e) = ctx
+        .tg
+        .set_my_commands(&[
+            ("resume", "Browse Agy/Pi/Favs sessions or search"),
+            ("fav", "Star or unstar the active session"),
+            ("status", "Show backend, session, workdir, and state"),
+            ("backend", "Switch between agy and pi"),
+            ("new", "Start a fresh session"),
+            ("cd", "Change working directory"),
+            ("cancel", "Abort running task and clear queue"),
+            ("help", "Show available commands"),
+        ])
+        .await
+    {
+        eprintln!("tg-bridge: setMyCommands warning: {e}");
+    }
     let mut backoff_secs = 2u64;
 
     loop {
@@ -185,7 +210,13 @@ async fn serve_loop(ctx: Arc<AppContext>) -> Result<()> {
                     {
                         handle_message(Arc::clone(&ctx), text.to_string()).await;
                     } else if let Some(att) = extract_attachment(&msg) {
-                        handle_media_message(Arc::clone(&ctx), att, msg.caption).await;
+                        handle_media_message(
+                            Arc::clone(&ctx),
+                            att,
+                            msg.caption,
+                            msg.media_group_id,
+                        )
+                        .await;
                     }
                 }
             }
@@ -263,13 +294,28 @@ async fn handle_message(ctx: Arc<AppContext>, text: String) {
             }
             Command::Cancel => {
                 let mut active = ctx.active_task.lock().await;
+                let cleared = {
+                    let mut q = ctx.pending_inputs.lock().await;
+                    let n = q.len();
+                    q.clear();
+                    n
+                };
+                // Invalidate any in-flight debounce timer.
+                *ctx.debounce_gen.lock().await += 1;
+
                 if let Some(task) = active.as_mut() {
                     if let Some(tx) = task.cancel_tx.take() {
                         let _ = tx.send(());
-                        "Cancelling running task...".into()
+                        if cleared > 0 {
+                            format!("Cancelling running task and cleared {cleared} queued item(s).")
+                        } else {
+                            "Cancelling running task...".into()
+                        }
                     } else {
                         "Cancellation already requested.".into()
                     }
+                } else if cleared > 0 {
+                    format!("Cleared {cleared} pending queued item(s).")
                 } else {
                     "No task is currently running.".into()
                 }
@@ -285,191 +331,236 @@ async fn handle_message(ctx: Arc<AppContext>, text: String) {
         return;
     }
 
-    spawn_prompt_task(ctx, text).await;
+    enqueue_input(ctx, text, None, Duration::from_millis(1500)).await;
 }
 
-async fn handle_media_message(ctx: Arc<AppContext>, att: Attachment, caption: Option<String>) {
-    let (cancel_tx, mut cancel_rx) = oneshot::channel();
-    {
-        let mut active = ctx.active_task.lock().await;
-        if active.is_some() {
-            let _ = ctx
-                .tg
-                .send_message(
-                    ctx.allowed_id,
-                    "Busy with a running task. Send /cancel to abort it first.",
-                    false,
-                )
-                .await;
-            return;
-        }
-        *active = Some(ActiveTask {
-            cancel_tx: Some(cancel_tx),
-        });
-    }
-
-    let (backend, session_id, workdir) = {
-        let st = ctx.state.lock().await;
-        (
-            st.backend,
-            st.active_session().map(str::to_string),
-            st.workdir.clone(),
-        )
-    };
-
+async fn handle_media_message(
+    ctx: Arc<AppContext>,
+    att: Attachment,
+    caption: Option<String>,
+    media_group_id: Option<String>,
+) {
+    // Download & transcribe in a background task so the polling loop keeps receiving
+    // remaining album items, follow-up voice notes, or /cancel without blocking.
     tokio::spawn(async move {
-        let typing_tg = ctx.tg.clone();
-        let typing_chat = ctx.allowed_id;
-        let typing_handle = tokio::spawn(async move {
-            loop {
-                let _ = typing_tg.send_typing(typing_chat).await;
-                tokio::time::sleep(Duration::from_secs(4)).await;
-            }
-        });
-
         let state_dir = ctx
             .state_path
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
 
-        let prep = tokio::select! {
-            _ = &mut cancel_rx => Err(anyhow!("Cancelled.")),
-            res = async {
-                let saved = download_attachment(&ctx.tg, &state_dir, &att).await?;
-                let transcript = if att.transcribe {
-                    let text = transcribe_audio(&saved, &state_dir, &ctx.tg, ctx.allowed_id).await?;
+        let _ = ctx.tg.send_typing(ctx.allowed_id).await;
+
+        let saved = match download_attachment(&ctx.tg, &state_dir, &att).await {
+            Ok(path) => path,
+            Err(e) => {
+                let _ = ctx
+                    .tg
+                    .send_message(ctx.allowed_id, &format!("Media error: {e}"), false)
+                    .await;
+                return;
+            }
+        };
+
+        let transcript = if att.transcribe {
+            match transcribe_audio(&saved, &state_dir, &ctx.tg, ctx.allowed_id).await {
+                Ok(text) => {
                     let _ = ctx
                         .tg
                         .send_message(ctx.allowed_id, &format!("🎤 \"{text}\""), true)
                         .await;
                     Some(text)
-                } else {
-                    None
-                };
-                Ok::<String, anyhow::Error>(build_media_prompt(
-                    caption.as_deref(),
-                    att.kind,
-                    &saved,
-                    att.mime_type.as_deref(),
-                    transcript.as_deref(),
-                ))
-            } => res,
-        };
-
-        let result = match prep {
-            Ok(prompt) => {
-                run_prompt(
-                    &ctx.runner,
-                    backend,
-                    session_id.as_deref(),
-                    &workdir,
-                    &prompt,
-                    cancel_rx,
-                )
-                .await
-            }
-            Err(e) => Err(e),
-        };
-
-        typing_handle.abort();
-        *ctx.active_task.lock().await = None;
-
-        let reply = match result {
-            Ok(outcome) => {
-                if let Some(new_sid) = outcome.session_id {
-                    let mut st = ctx.state.lock().await;
-                    match backend {
-                        Backend::Agy => st.agy_conversation_id = Some(new_sid),
-                        Backend::Pi => st.pi_session_id = Some(new_sid),
-                    }
-                    if let Err(e) = st.save(&ctx.state_path) {
-                        eprintln!("tg-bridge: failed to persist session id: {e}");
-                    }
                 }
-                outcome.response
+                Err(e) => {
+                    let _ = ctx
+                        .tg
+                        .send_message(ctx.allowed_id, &format!("Transcription error: {e}"), false)
+                        .await;
+                    return;
+                }
             }
-            Err(e) => format!("Error ({backend}): {e}"),
+        } else {
+            None
         };
 
-        if let Err(e) = ctx.tg.send_message(ctx.allowed_id, &reply, false).await {
-            eprintln!("tg-bridge: failed to send media reply: {e}");
-        }
+        let has_text =
+            caption.as_deref().is_some_and(|c| !c.trim().is_empty()) || transcript.is_some();
+        let delay = if !has_text || media_group_id.is_some() {
+            Duration::from_millis(2500)
+        } else {
+            Duration::from_millis(1500)
+        };
+
+        let chunk = build_media_prompt(
+            caption.as_deref(),
+            att.kind,
+            &saved,
+            att.mime_type.as_deref(),
+            transcript.as_deref(),
+        );
+        enqueue_input(ctx, chunk, media_group_id, delay).await;
     });
 }
 
-async fn spawn_prompt_task(ctx: Arc<AppContext>, text: String) {
-    // Regular prompt: run in background task so /cancel and /status remain responsive.
-    let (cancel_tx, cancel_rx) = oneshot::channel();
-    {
-        let mut active = ctx.active_task.lock().await;
-        if active.is_some() {
+async fn enqueue_input(
+    ctx: Arc<AppContext>,
+    prompt_chunk: String,
+    media_group_id: Option<String>,
+    debounce_delay: Duration,
+) {
+    let (is_busy, queued_len, same_album) = {
+        let active = ctx.active_task.lock().await;
+        let mut q = ctx.pending_inputs.lock().await;
+        let same_album = media_group_id.is_some()
+            && q.last().and_then(|last| last.media_group_id.as_deref())
+                == media_group_id.as_deref();
+        q.push(PendingInput {
+            prompt_chunk,
+            media_group_id,
+        });
+        (active.is_some(), q.len(), same_album)
+    };
+
+    if is_busy {
+        if !same_album {
             let _ = ctx
                 .tg
                 .send_message(
                     ctx.allowed_id,
-                    "Busy with a running task. Send /cancel to abort it first.",
-                    false,
+                    &format!("Queued ({queued_len} pending)."),
+                    true,
                 )
                 .await;
+        }
+        return;
+    }
+
+    let my_gen = {
+        let mut gen_guard = ctx.debounce_gen.lock().await;
+        *gen_guard += 1;
+        *gen_guard
+    };
+
+    let ctx_clone = Arc::clone(&ctx);
+    tokio::spawn(async move {
+        tokio::time::sleep(debounce_delay).await;
+        if *ctx_clone.debounce_gen.lock().await != my_gen {
             return;
         }
+        flush_pending_if_idle(ctx_clone).await;
+    });
+}
+
+fn combine_pending_inputs(items: &[PendingInput]) -> String {
+    if items.len() == 1 {
+        return items[0].prompt_chunk.clone();
+    }
+    items
+        .iter()
+        .map(|i| i.prompt_chunk.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n---\n\n")
+}
+
+async fn flush_pending_if_idle(ctx: Arc<AppContext>) {
+    let (cancel_rx, initial_prompt) = {
+        let mut active = ctx.active_task.lock().await;
+        if active.is_some() {
+            return;
+        }
+        let mut q = ctx.pending_inputs.lock().await;
+        if q.is_empty() {
+            return;
+        }
+        let batch = std::mem::take(&mut *q);
+        let (cancel_tx, cancel_rx) = oneshot::channel();
         *active = Some(ActiveTask {
             cancel_tx: Some(cancel_tx),
         });
-    }
-
-    let (backend, session_id, workdir) = {
-        let st = ctx.state.lock().await;
-        (
-            st.backend,
-            st.active_session().map(str::to_string),
-            st.workdir.clone(),
-        )
+        (cancel_rx, combine_pending_inputs(&batch))
     };
 
     tokio::spawn(async move {
-        let typing_tg = ctx.tg.clone();
-        let typing_chat = ctx.allowed_id;
-        let typing_handle = tokio::spawn(async move {
-            loop {
-                let _ = typing_tg.send_typing(typing_chat).await;
-                tokio::time::sleep(Duration::from_secs(4)).await;
-            }
-        });
+        let mut current_prompt = initial_prompt;
+        let mut current_cancel_rx = cancel_rx;
 
-        let result = run_prompt(
-            &ctx.runner,
-            backend,
-            session_id.as_deref(),
-            &workdir,
-            &text,
-            cancel_rx,
-        )
-        .await;
+        loop {
+            let (backend, session_id, workdir) = {
+                let st = ctx.state.lock().await;
+                (
+                    st.backend,
+                    st.active_session().map(str::to_string),
+                    st.workdir.clone(),
+                )
+            };
 
-        typing_handle.abort();
-        *ctx.active_task.lock().await = None;
-
-        let reply = match result {
-            Ok(outcome) => {
-                if let Some(new_sid) = outcome.session_id {
-                    let mut st = ctx.state.lock().await;
-                    match backend {
-                        Backend::Agy => st.agy_conversation_id = Some(new_sid),
-                        Backend::Pi => st.pi_session_id = Some(new_sid),
-                    }
-                    if let Err(e) = st.save(&ctx.state_path) {
-                        eprintln!("tg-bridge: failed to persist session id: {e}");
-                    }
+            let typing_tg = ctx.tg.clone();
+            let typing_chat = ctx.allowed_id;
+            let typing_handle = tokio::spawn(async move {
+                loop {
+                    let _ = typing_tg.send_typing(typing_chat).await;
+                    tokio::time::sleep(Duration::from_secs(4)).await;
                 }
-                outcome.response
-            }
-            Err(e) => format!("Error ({backend}): {e}"),
-        };
+            });
 
-        if let Err(e) = ctx.tg.send_message(ctx.allowed_id, &reply, false).await {
-            eprintln!("tg-bridge: failed to send reply: {e}");
+            let result = run_prompt(
+                &ctx.runner,
+                backend,
+                session_id.as_deref(),
+                &workdir,
+                &current_prompt,
+                current_cancel_rx,
+            )
+            .await;
+
+            typing_handle.abort();
+
+            let reply = match result {
+                Ok(outcome) => {
+                    if let Some(new_sid) = outcome.session_id {
+                        let mut st = ctx.state.lock().await;
+                        match backend {
+                            Backend::Agy => st.agy_conversation_id = Some(new_sid),
+                            Backend::Pi => st.pi_session_id = Some(new_sid),
+                        }
+                        if let Err(e) = st.save(&ctx.state_path) {
+                            eprintln!("tg-bridge: failed to persist session id: {e}");
+                        }
+                    }
+                    outcome.response
+                }
+                Err(e) => format!("Error ({backend}): {e}"),
+            };
+
+            if let Err(e) = ctx.tg.send_message(ctx.allowed_id, &reply, false).await {
+                eprintln!("tg-bridge: failed to send reply: {e}");
+            }
+
+            // Atomically check if anything was queued while this turn ran.
+            let next_turn = {
+                let mut active = ctx.active_task.lock().await;
+                let mut q = ctx.pending_inputs.lock().await;
+                if q.is_empty() {
+                    *active = None;
+                    None
+                } else {
+                    let batch = std::mem::take(&mut *q);
+                    let (next_tx, next_rx) = oneshot::channel();
+                    *active = Some(ActiveTask {
+                        cancel_tx: Some(next_tx),
+                    });
+                    Some((combine_pending_inputs(&batch), next_rx))
+                }
+            };
+
+            match next_turn {
+                Some((prompt, rx)) => {
+                    current_prompt = prompt;
+                    current_cancel_rx = rx;
+                }
+                None => break,
+            }
         }
     });
 }

@@ -41,6 +41,7 @@ pub struct Message {
     pub from: Option<User>,
     pub text: Option<String>,
     pub caption: Option<String>,
+    pub media_group_id: Option<String>,
     pub voice: Option<Voice>,
     pub audio: Option<Audio>,
     pub photo: Option<Vec<PhotoSize>>,
@@ -332,6 +333,38 @@ impl TelegramClient {
             .send()
             .await
             .map_err(|e| anyhow!("telegram sendChatAction failed: {}", sanitize_error(&e)))?;
+        Ok(())
+    }
+
+    pub async fn set_my_commands(&self, commands: &[(&str, &str)]) -> Result<()> {
+        #[derive(Serialize)]
+        struct BotCommand<'a> {
+            command: &'a str,
+            description: &'a str,
+        }
+        #[derive(Serialize)]
+        struct SetMyCommandsReq<'a> {
+            commands: Vec<BotCommand<'a>>,
+        }
+        let req = SetMyCommandsReq {
+            commands: commands
+                .iter()
+                .map(|(command, description)| BotCommand {
+                    command,
+                    description,
+                })
+                .collect(),
+        };
+        let resp = self
+            .http
+            .post(self.endpoint("setMyCommands"))
+            .json(&req)
+            .send()
+            .await
+            .map_err(|e| anyhow!("telegram setMyCommands failed: {}", sanitize_error(&e)))?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("telegram setMyCommands HTTP {}", resp.status()));
+        }
         Ok(())
     }
 
