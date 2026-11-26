@@ -37,10 +37,44 @@
     SQL
   '';
 
+  systemd.services.ghostfolio-redis-secret = {
+    description = "Generate ephemeral runtime password for Ghostfolio Redis";
+    before = [
+      "redis-ghostfolio.service"
+      "ghostfolio.service"
+    ];
+    path = with pkgs; [coreutils openssl];
+    script = ''
+      set -euo pipefail
+      DIR="/run/ghostfolio-redis"
+      install -d -m 0750 -o redis-ghostfolio -g ghostfolio "$DIR"
+      if [ ! -s "$DIR/pass" ] || [ ! -s "$DIR/env" ]; then
+        PASS="$(openssl rand -hex 32)"
+        install -m 0600 -o redis-ghostfolio -g redis-ghostfolio /dev/null "$DIR/pass"
+        printf '%s\n' "$PASS" > "$DIR/pass"
+        chmod 0400 "$DIR/pass"
+        install -m 0600 -o ghostfolio -g ghostfolio /dev/null "$DIR/env"
+        printf 'REDIS_PASSWORD=%s\n' "$PASS" > "$DIR/env"
+        chmod 0400 "$DIR/env"
+      fi
+    '';
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      UMask = "0077";
+    };
+  };
+
   services.redis.servers.ghostfolio = {
     enable = true;
     bind = "127.0.0.1";
     port = 6380;
+    requirePassFile = "/run/ghostfolio-redis/pass";
+  };
+
+  systemd.services.redis-ghostfolio = {
+    after = ["ghostfolio-redis-secret.service"];
+    requires = ["ghostfolio-redis-secret.service"];
   };
 
   sops.secrets.ghostfolioAccessTokenSalt = {
@@ -70,10 +104,12 @@
     after = [
       "network.target"
       "postgresql.service"
+      "ghostfolio-redis-secret.service"
       "redis-ghostfolio.service"
     ];
     requires = [
       "postgresql.service"
+      "ghostfolio-redis-secret.service"
       "redis-ghostfolio.service"
     ];
     wantedBy = ["multi-user.target"];
@@ -94,7 +130,10 @@
       Type = "simple";
       User = "ghostfolio";
       Group = "ghostfolio";
-      EnvironmentFile = config.sops.templates."ghostfolio.env".path;
+      EnvironmentFile = [
+        config.sops.templates."ghostfolio.env".path
+        "/run/ghostfolio-redis/env"
+      ];
       ExecStartPre = "${pkgs.ghostfolio}/bin/ghostfolio-migrate";
       ExecStart = "${pkgs.ghostfolio}/bin/ghostfolio";
       Restart = "on-failure";
