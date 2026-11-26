@@ -612,37 +612,6 @@ impl TelegramClient {
         Ok(())
     }
 
-    pub async fn set_my_short_description(&self, short_description: &str) -> Result<()> {
-        #[derive(Serialize)]
-        struct SetMyShortDescReq<'a> {
-            short_description: &'a str,
-        }
-        let resp = self
-            .http
-            .post(self.endpoint("setMyShortDescription"))
-            .json(&SetMyShortDescReq { short_description })
-            .send()
-            .await
-            .map_err(|e| {
-                anyhow!(
-                    "telegram setMyShortDescription request failed: {}",
-                    sanitize_error(&e)
-                )
-            })?;
-        let status = resp.status();
-        let body: ApiResponse<bool> = resp
-            .json()
-            .await
-            .map_err(|e| anyhow!("telegram setMyShortDescription decode failed ({status}): {e}"))?;
-        if !body.ok {
-            return Err(anyhow!(
-                "telegram setMyShortDescription error ({status}): {}",
-                body.description.unwrap_or_else(|| "unknown error".into())
-            ));
-        }
-        Ok(())
-    }
-
     pub async fn edit_plain_message_text(
         &self,
         chat_id: i64,

@@ -5,7 +5,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 
 const STALE_SECS: i64 = 900;
-const SHORT_DESC_MAX_CHARS: usize = 120;
 
 #[derive(Debug, Deserialize)]
 struct UsageCacheFile {
@@ -44,14 +43,6 @@ struct UsageWindow {
     reset_at: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LimitsStatus {
-    /// Compact single-line text for Telegram `setMyShortDescription` (<= 120 chars).
-    pub short_description: String,
-    /// Single-line text for the silently pinned status bar (no overflow in Telegram's preview).
-    pub pinned_text: String,
-}
-
 #[derive(Debug, Clone)]
 struct RenderedWindow {
     short_label: String,
@@ -75,16 +66,16 @@ pub fn default_cache_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/noctalia"))
 }
 
-pub fn read_limits_status() -> Option<LimitsStatus> {
+pub fn read_pinned_limits_text() -> Option<String> {
     let dir = default_cache_dir()?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    read_limits_status_from_dir(&dir, now)
+    read_pinned_limits_text_from_dir(&dir, now)
 }
 
-pub fn read_limits_status_from_dir(dir: &Path, now_unix: i64) -> Option<LimitsStatus> {
+pub fn read_pinned_limits_text_from_dir(dir: &Path, now_unix: i64) -> Option<String> {
     let mut providers = Vec::new();
 
     if let Some(agy) = parse_provider_file(
@@ -121,17 +112,11 @@ pub fn read_limits_status_from_dir(dir: &Path, now_unix: i64) -> Option<LimitsSt
 
     let compact_line = compact_parts.join(" | ");
     let any_stale = providers.iter().any(|p| p.stale);
-    let short_description = truncate_chars(&compact_line, SHORT_DESC_MAX_CHARS);
-    let pinned_text = if any_stale {
-        format!("⚡ {compact_line} (stale)")
+    if any_stale {
+        Some(format!("⚡ {compact_line} (stale)"))
     } else {
-        format!("⚡ {compact_line}")
-    };
-
-    Some(LimitsStatus {
-        short_description,
-        pinned_text,
-    })
+        Some(format!("⚡ {compact_line}"))
+    }
 }
 
 fn parse_provider_file(
@@ -202,14 +187,6 @@ fn render_window(window: &UsageWindow, now_unix: i64) -> RenderedWindow {
     }
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_string();
-    }
-    let cut: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-    format!("{cut}…")
-}
-
 /// Parse an RFC3339/ISO-8601 UTC timestamp like `2026-11-26T20:17:24.000Z` into unix seconds.
 fn parse_iso8601_utc(s: &str) -> Option<i64> {
     let core = s.trim().strip_suffix('Z')?;
@@ -278,16 +255,8 @@ mod tests {
         )
         .unwrap();
 
-        let status = read_limits_status_from_dir(&dir, now).expect("limits status");
-        assert_eq!(
-            status.short_description,
-            "Agy 5h 26% · W 16% | OAI 5h 12% · W —"
-        );
-        assert!(status.short_description.chars().count() <= SHORT_DESC_MAX_CHARS);
-        assert_eq!(
-            status.pinned_text,
-            "⚡ Agy 5h 26% · W 16% | OAI 5h 12% · W —"
-        );
+        let pinned = read_pinned_limits_text_from_dir(&dir, now).expect("limits text");
+        assert_eq!(pinned, "⚡ Agy 5h 26% · W 16% | OAI 5h 12% · W —");
 
         let _ = fs::remove_dir_all(&dir);
     }

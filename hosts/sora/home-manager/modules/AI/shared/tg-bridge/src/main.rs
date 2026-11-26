@@ -231,7 +231,7 @@ async fn serve_loop(ctx: Arc<AppContext>) -> Result<()> {
 
     // Background proactive pulse & reminder loop (strictly isolated from active chat).
     tokio::spawn(pulse_loop(Arc::clone(&ctx)));
-    // Background 5h/weekly quota sync (bot About bio + silent pinned status message).
+    // Background 5h/weekly quota sync (silent pinned status bar).
     tokio::spawn(limits_sync_loop(Arc::clone(&ctx)));
 
     let mut backoff_secs = 2u64;
@@ -1750,40 +1750,22 @@ fn default_state_path() -> PathBuf {
 }
 
 async fn limits_sync_loop(ctx: Arc<AppContext>) {
-    let mut last_bio: Option<String> = None;
     let mut last_pin: Option<String> = None;
     let mut interval = tokio::time::interval(Duration::from_secs(300));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         interval.tick().await;
-        sync_limits_once(&ctx, &mut last_bio, &mut last_pin).await;
+        sync_limits_once(&ctx, &mut last_pin).await;
     }
 }
 
-async fn sync_limits_once(
-    ctx: &Arc<AppContext>,
-    last_bio: &mut Option<String>,
-    last_pin: &mut Option<String>,
-) {
-    let Some(status) = limits::read_limits_status() else {
+async fn sync_limits_once(ctx: &Arc<AppContext>, last_pin: &mut Option<String>) {
+    let Some(pinned_text) = limits::read_pinned_limits_text() else {
         return;
     };
 
-    if last_bio.as_deref() != Some(status.short_description.as_str()) {
-        match ctx
-            .tg
-            .set_my_short_description(&status.short_description)
-            .await
-        {
-            Ok(()) => {
-                *last_bio = Some(status.short_description.clone());
-            }
-            Err(e) => eprintln!("tg-bridge: setMyShortDescription warning: {e}"),
-        }
-    }
-
-    if last_pin.as_deref() == Some(status.pinned_text.as_str()) {
+    if last_pin.as_deref() == Some(pinned_text.as_str()) {
         return;
     }
 
@@ -1792,11 +1774,11 @@ async fn sync_limits_once(
     if let Some(msg_id) = existing_id {
         match ctx
             .tg
-            .edit_plain_message_text(ctx.allowed_id, msg_id, &status.pinned_text)
+            .edit_plain_message_text(ctx.allowed_id, msg_id, &pinned_text)
             .await
         {
             Ok(()) => {
-                *last_pin = Some(status.pinned_text);
+                *last_pin = Some(pinned_text);
                 return;
             }
             Err(e) => {
@@ -1815,7 +1797,7 @@ async fn sync_limits_once(
 
     match ctx
         .tg
-        .send_message_returning_id(ctx.allowed_id, &status.pinned_text, true)
+        .send_message_returning_id(ctx.allowed_id, &pinned_text, true)
         .await
     {
         Ok(new_id) => {
@@ -1829,7 +1811,7 @@ async fn sync_limits_once(
                     eprintln!("tg-bridge: failed to save limits_pin_message_id: {e}");
                 }
             }
-            *last_pin = Some(status.pinned_text);
+            *last_pin = Some(pinned_text);
         }
         Err(e) => eprintln!("tg-bridge: limits pin send warning: {e}"),
     }
