@@ -72,8 +72,10 @@ in {
       Service = {
         ExecStart = "${lib.getExe tgBridge} --token-file ${cfg.tokenFile} --chat-id-file ${cfg.chatIdFile} serve";
         Environment = [
-          "PATH=/run/wrappers/bin:${pkgs.sqlite}/bin:${config.home.profileDirectory}/bin:/run/current-system/sw/bin"
+          "PATH=${pkgs.sqlite}/bin:${config.home.profileDirectory}/bin:/run/current-system/sw/bin"
+          "TG_BRIDGE=1"
         ];
+        NoNewPrivileges = true;
         Restart = "on-failure";
         RestartSec = "5s";
         TimeoutStopSec = "30s";

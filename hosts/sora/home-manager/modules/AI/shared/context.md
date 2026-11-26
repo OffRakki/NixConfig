@@ -74,6 +74,11 @@ Spawn sudo kitty: `kitty --directory <workdir> -e sh -c '<cmd> || exec bash'`
 10-min timeout on shell tool. No `&`. Kitty opens its own window.
 `DISPLAY` and `WAYLAND_DISPLAY` available.
 
+**Telegram (`tg-bridge` / `TG_BRIDGE=1`) — NO SUDO:** Never run `sudo` or any
+command that triggers privileged auth (e.g. `nh os switch`, `nixos-rebuild switch`,
+spawning sudo kitty) when handling messages from `tg-bridge`. Build/verify only
+and leave privileged actions for Lucky at the desktop.
+
 ## Clipboard
 
 Wayland — `wl-paste -l` to check, then `wl-copy`. Load `linux` skill.
