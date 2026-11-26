@@ -1,6 +1,7 @@
 mod backend;
 mod commands;
 mod format;
+mod limits;
 mod media;
 mod pulse;
 mod sessions;
@@ -230,6 +231,8 @@ async fn serve_loop(ctx: Arc<AppContext>) -> Result<()> {
 
     // Background proactive pulse & reminder loop (strictly isolated from active chat).
     tokio::spawn(pulse_loop(Arc::clone(&ctx)));
+    // Background 5h/weekly quota sync (bot About bio + silent pinned status message).
+    tokio::spawn(limits_sync_loop(Arc::clone(&ctx)));
 
     let mut backoff_secs = 2u64;
 
@@ -1744,6 +1747,92 @@ fn default_state_path() -> PathBuf {
         return PathBuf::from(home).join(".local/state/tg-bridge/state.json");
     }
     PathBuf::from("/tmp/tg-bridge-state.json")
+}
+
+async fn limits_sync_loop(ctx: Arc<AppContext>) {
+    let mut last_bio: Option<String> = None;
+    let mut last_pin: Option<String> = None;
+    let mut interval = tokio::time::interval(Duration::from_secs(300));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        interval.tick().await;
+        sync_limits_once(&ctx, &mut last_bio, &mut last_pin).await;
+    }
+}
+
+async fn sync_limits_once(
+    ctx: &Arc<AppContext>,
+    last_bio: &mut Option<String>,
+    last_pin: &mut Option<String>,
+) {
+    let Some(status) = limits::read_limits_status() else {
+        return;
+    };
+
+    if last_bio.as_deref() != Some(status.short_description.as_str()) {
+        match ctx
+            .tg
+            .set_my_short_description(&status.short_description)
+            .await
+        {
+            Ok(()) => {
+                *last_bio = Some(status.short_description.clone());
+            }
+            Err(e) => eprintln!("tg-bridge: setMyShortDescription warning: {e}"),
+        }
+    }
+
+    if last_pin.as_deref() == Some(status.pinned_text.as_str()) {
+        return;
+    }
+
+    let existing_id = { ctx.state.lock().await.limits_pin_message_id };
+
+    if let Some(msg_id) = existing_id {
+        match ctx
+            .tg
+            .edit_plain_message_text(ctx.allowed_id, msg_id, &status.pinned_text)
+            .await
+        {
+            Ok(()) => {
+                *last_pin = Some(status.pinned_text);
+                return;
+            }
+            Err(e) => {
+                let err_str = e.to_string().to_ascii_lowercase();
+                let unrecoverable = err_str.contains("message to edit not found")
+                    || err_str.contains("message can't be edited")
+                    || err_str.contains("message_id_invalid");
+                if !unrecoverable {
+                    eprintln!("tg-bridge: limits pin edit warning: {e}");
+                    return;
+                }
+                eprintln!("tg-bridge: limits pin message {msg_id} gone ({e}); recreating");
+            }
+        }
+    }
+
+    match ctx
+        .tg
+        .send_message_returning_id(ctx.allowed_id, &status.pinned_text, true)
+        .await
+    {
+        Ok(new_id) => {
+            if let Err(e) = ctx.tg.pin_chat_message(ctx.allowed_id, new_id, true).await {
+                eprintln!("tg-bridge: pinChatMessage warning: {e}");
+            }
+            {
+                let mut st = ctx.state.lock().await;
+                st.limits_pin_message_id = Some(new_id);
+                if let Err(e) = st.save(&ctx.state_path) {
+                    eprintln!("tg-bridge: failed to save limits_pin_message_id: {e}");
+                }
+            }
+            *last_pin = Some(status.pinned_text);
+        }
+        Err(e) => eprintln!("tg-bridge: limits pin send warning: {e}"),
+    }
 }
 
 async fn shutdown_signal() {

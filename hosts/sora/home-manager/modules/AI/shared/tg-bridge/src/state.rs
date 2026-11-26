@@ -50,6 +50,8 @@ pub struct BridgeState {
     pub thinking_level: Option<String>,
     #[serde(default = "default_true")]
     pub show_thinking: bool,
+    #[serde(default)]
+    pub limits_pin_message_id: Option<i64>,
 }
 
 fn default_true() -> bool {
@@ -75,6 +77,7 @@ impl Default for BridgeState {
             favorites: BTreeSet::new(),
             thinking_level: None,
             show_thinking: true,
+            limits_pin_message_id: None,
         }
     }
 }
@@ -165,6 +168,7 @@ mod tests {
             favorites: BTreeSet::new(),
             thinking_level: Some("high".into()),
             show_thinking: true,
+            limits_pin_message_id: None,
         };
         assert!(state.toggle_favorite(Backend::Agy, "conv-123"));
         assert!(

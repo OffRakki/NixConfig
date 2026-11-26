@@ -208,6 +208,17 @@ impl TelegramClient {
             .await
     }
 
+    pub async fn send_message_returning_id(
+        &self,
+        chat_id: i64,
+        text: &str,
+        silent: bool,
+    ) -> Result<i64> {
+        self.post_send_message(chat_id, text, silent, None, None)
+            .await?
+            .ok_or_else(|| anyhow!("telegram sendMessage returned no message_id"))
+    }
+
     pub async fn send_markdown(&self, chat_id: i64, text: &str, silent: bool) -> Result<()> {
         self.send_message_inner(chat_id, text, silent, None, true)
             .await
@@ -597,6 +608,122 @@ impl TelegramClient {
             .map_err(|e| anyhow!("telegram setMyCommands failed: {}", sanitize_error(&e)))?;
         if !resp.status().is_success() {
             return Err(anyhow!("telegram setMyCommands HTTP {}", resp.status()));
+        }
+        Ok(())
+    }
+
+    pub async fn set_my_short_description(&self, short_description: &str) -> Result<()> {
+        #[derive(Serialize)]
+        struct SetMyShortDescReq<'a> {
+            short_description: &'a str,
+        }
+        let resp = self
+            .http
+            .post(self.endpoint("setMyShortDescription"))
+            .json(&SetMyShortDescReq { short_description })
+            .send()
+            .await
+            .map_err(|e| {
+                anyhow!(
+                    "telegram setMyShortDescription request failed: {}",
+                    sanitize_error(&e)
+                )
+            })?;
+        let status = resp.status();
+        let body: ApiResponse<bool> = resp
+            .json()
+            .await
+            .map_err(|e| anyhow!("telegram setMyShortDescription decode failed ({status}): {e}"))?;
+        if !body.ok {
+            return Err(anyhow!(
+                "telegram setMyShortDescription error ({status}): {}",
+                body.description.unwrap_or_else(|| "unknown error".into())
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn edit_plain_message_text(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        text: &str,
+    ) -> Result<()> {
+        #[derive(Serialize)]
+        struct EditPlainReq<'a> {
+            chat_id: i64,
+            message_id: i64,
+            text: &'a str,
+        }
+        let resp = self
+            .http
+            .post(self.endpoint("editMessageText"))
+            .json(&EditPlainReq {
+                chat_id,
+                message_id,
+                text,
+            })
+            .send()
+            .await
+            .map_err(|e| {
+                anyhow!(
+                    "telegram editMessageText request failed: {}",
+                    sanitize_error(&e)
+                )
+            })?;
+        let status = resp.status();
+        let body: ApiResponse<serde_json::Value> = resp
+            .json()
+            .await
+            .map_err(|e| anyhow!("telegram editMessageText decode failed ({status}): {e}"))?;
+        if !body.ok {
+            let desc = body.description.unwrap_or_else(|| "unknown error".into());
+            if desc.contains("message is not modified") {
+                return Ok(());
+            }
+            return Err(anyhow!("telegram editMessageText error ({status}): {desc}"));
+        }
+        Ok(())
+    }
+
+    pub async fn pin_chat_message(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        silent: bool,
+    ) -> Result<()> {
+        #[derive(Serialize)]
+        struct PinReq {
+            chat_id: i64,
+            message_id: i64,
+            disable_notification: bool,
+        }
+        let resp = self
+            .http
+            .post(self.endpoint("pinChatMessage"))
+            .json(&PinReq {
+                chat_id,
+                message_id,
+                disable_notification: silent,
+            })
+            .send()
+            .await
+            .map_err(|e| {
+                anyhow!(
+                    "telegram pinChatMessage request failed: {}",
+                    sanitize_error(&e)
+                )
+            })?;
+        let status = resp.status();
+        let body: ApiResponse<bool> = resp
+            .json()
+            .await
+            .map_err(|e| anyhow!("telegram pinChatMessage decode failed ({status}): {e}"))?;
+        if !body.ok {
+            return Err(anyhow!(
+                "telegram pinChatMessage error ({status}): {}",
+                body.description.unwrap_or_else(|| "unknown error".into())
+            ));
         }
         Ok(())
     }
