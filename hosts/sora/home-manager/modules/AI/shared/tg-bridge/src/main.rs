@@ -7,7 +7,7 @@ mod state;
 mod telegram;
 
 use anyhow::{Context, Result, anyhow};
-use backend::{RunnerConfig, run_prompt};
+use backend::{LiveProgress, RunnerConfig, run_prompt};
 use clap::{Args, Parser, Subcommand};
 use commands::{
     Command, format_status, handle_backend, handle_cd, handle_thinking, handle_trace, help_text,
@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use telegram::{CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, TelegramClient};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, oneshot, watch};
 
 #[derive(Parser)]
 #[command(
@@ -528,6 +528,77 @@ async fn flush_pending_if_idle(ctx: Arc<AppContext>) {
                 }
             });
 
+            // Live expandable thinking box updater (throttled to ~2.5s for Telegram edit limits).
+            let (progress_tx, live_handle) = if show_thinking {
+                let (tx, mut rx) = watch::channel(LiveProgress::default());
+                let live_tg = ctx.tg.clone();
+                let live_chat = ctx.allowed_id;
+                let handle = tokio::spawn(async move {
+                    let mut live_msg_id: Option<i64> = None;
+                    let mut last_rendered = String::new();
+                    let mut last_edit = Instant::now() - Duration::from_secs(10);
+
+                    loop {
+                        // Wait for an update or 1.5s initial tick to show "Thinking…".
+                        let wait_res = if live_msg_id.is_none() {
+                            tokio::time::timeout(Duration::from_millis(1500), rx.changed()).await
+                        } else {
+                            Ok(rx.changed().await)
+                        };
+
+                        // Sender dropped (turn finished).
+                        if let Ok(Err(_)) = wait_res {
+                            break;
+                        }
+
+                        // Respect Telegram editMessageText rate limits (~2.5s between edits).
+                        let elapsed = last_edit.elapsed();
+                        if live_msg_id.is_some() && elapsed < Duration::from_millis(2500) {
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_millis(2500) - elapsed) => {}
+                                changed = rx.changed() => {
+                                    if changed.is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+
+                        let snapshot = rx.borrow().clone();
+                        let html = format::format_live_thinking_blockquote(
+                            &snapshot.thinking,
+                            snapshot.status.as_deref(),
+                        );
+                        if html == last_rendered {
+                            continue;
+                        }
+
+                        if let Some(id) = live_msg_id {
+                            if live_tg
+                                .edit_html_message(live_chat, id, &html)
+                                .await
+                                .is_ok()
+                            {
+                                last_rendered = html;
+                                last_edit = Instant::now();
+                            }
+                        } else if let Ok(Some(id)) =
+                            live_tg.send_html_returning_id(live_chat, &html, true).await
+                        {
+                            live_msg_id = Some(id);
+                            last_rendered = html;
+                            last_edit = Instant::now();
+                        }
+                    }
+
+                    live_msg_id
+                });
+                (Some(tx), Some(handle))
+            } else {
+                (None, None)
+            };
+
             let result = run_prompt(
                 &ctx.runner,
                 backend,
@@ -535,11 +606,16 @@ async fn flush_pending_if_idle(ctx: Arc<AppContext>) {
                 thinking_level.as_deref(),
                 &workdir,
                 &current_prompt,
+                progress_tx,
                 current_cancel_rx,
             )
             .await;
 
             typing_handle.abort();
+            let live_msg_id = match live_handle {
+                Some(h) => h.await.ok().flatten(),
+                None => None,
+            };
 
             let (reply, thinking) = match result {
                 Ok(outcome) => {
@@ -565,7 +641,13 @@ async fn flush_pending_if_idle(ctx: Arc<AppContext>) {
 
             if let Err(e) = ctx
                 .tg
-                .send_reply_with_thinking(ctx.allowed_id, thinking.as_deref(), &reply, false)
+                .finish_reply_with_thinking(
+                    ctx.allowed_id,
+                    live_msg_id,
+                    thinking.as_deref(),
+                    &reply,
+                    false,
+                )
                 .await
             {
                 eprintln!("tg-bridge: failed to send reply: {e}");
