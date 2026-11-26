@@ -973,8 +973,12 @@ async fn handle_callback_query(ctx: Arc<AppContext>, cq: CallbackQuery) {
     };
     let msg_id = cq.message.as_ref().map(|m| m.message_id);
 
-    // Reply-to-ping button: `reply:<ping_id>`
-    if let Some(ping_id) = data.strip_prefix("reply:") {
+    // Reply-to-ping button: `reply:<ping_id>` (current chat) or `replynew:<ping_id>` (fresh chat)
+    if let Some((start_new, ping_id)) = data
+        .strip_prefix("replynew:")
+        .map(|id| (true, id))
+        .or_else(|| data.strip_prefix("reply:").map(|id| (false, id)))
+    {
         let ping_text = {
             let p = ctx.pulse.lock().await;
             p.recent_pings.get(ping_id).cloned()
@@ -982,18 +986,32 @@ async fn handle_callback_query(ctx: Arc<AppContext>, cq: CallbackQuery) {
         match ping_text {
             Some(text) => {
                 *ctx.pending_reply_context.lock().await = Some(text);
+                let ack = if start_new {
+                    let mut st = ctx.state.lock().await;
+                    st.reset_active_session();
+                    let backend = st.backend;
+                    if let Err(e) = st.save(&ctx.state_path) {
+                        eprintln!("tg-bridge: failed to save state: {e}");
+                    }
+                    format!(
+                        "Started a fresh {backend} session with that ping loaded — send your reply below."
+                    )
+                } else {
+                    "Context loaded — send your reply below and Ciel will bring that ping into your active chat."
+                        .into()
+                };
                 let _ = ctx
                     .tg
-                    .answer_callback_query(&cq.id, Some("Context loaded"))
-                    .await;
-                let _ = ctx
-                    .tg
-                    .send_message(
-                        ctx.allowed_id,
-                        "Context loaded — send your reply below and Ciel will bring that ping into your active chat.",
-                        true,
+                    .answer_callback_query(
+                        &cq.id,
+                        Some(if start_new {
+                            "Fresh chat ready"
+                        } else {
+                            "Context loaded"
+                        }),
                     )
                     .await;
+                let _ = ctx.tg.send_message(ctx.allowed_id, &ack, true).await;
             }
             None => {
                 let _ = ctx
@@ -1439,10 +1457,16 @@ async fn send_proactive_ping(ctx: &AppContext, text: &str) {
     };
 
     let keyboard = InlineKeyboardMarkup {
-        inline_keyboard: vec![vec![InlineKeyboardButton {
-            text: "💬 Reply to this".into(),
-            callback_data: format!("reply:{ping_id}"),
-        }]],
+        inline_keyboard: vec![vec![
+            InlineKeyboardButton {
+                text: "💬 Reply here".into(),
+                callback_data: format!("reply:{ping_id}"),
+            },
+            InlineKeyboardButton {
+                text: "🆕 New chat".into(),
+                callback_data: format!("replynew:{ping_id}"),
+            },
+        ]],
     };
 
     if let Err(e) = ctx
