@@ -344,6 +344,161 @@ fn extract_pi_message_text(content: Option<&serde_json::Value>) -> Option<String
     None
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentMessage {
+    pub is_user: bool,
+    pub text: String,
+}
+
+/// Returns up to the last `per_side` messages from Lucky and `per_side` from Ciel,
+/// preserved in chronological order.
+pub fn get_recent_messages(
+    backend: Backend,
+    session_id: &str,
+    per_side: usize,
+) -> Vec<RecentMessage> {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    match backend {
+        Backend::Agy => {
+            let path = home
+                .join(".gemini/antigravity-cli/brain")
+                .join(session_id)
+                .join(".system_generated/logs/transcript.jsonl");
+            read_agy_recent_messages(&path, per_side)
+        }
+        Backend::Pi => {
+            let dir = home.join(".pi/agent/sessions");
+            let Some(file) = find_pi_session_file(&dir, session_id) else {
+                return Vec::new();
+            };
+            read_pi_recent_messages(&file, per_side)
+        }
+    }
+}
+
+fn read_agy_recent_messages(transcript_path: &Path, per_side: usize) -> Vec<RecentMessage> {
+    let Ok(file) = File::open(transcript_path) else {
+        return Vec::new();
+    };
+    let mut all = Vec::new();
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let kind = val.get("type").and_then(|v| v.as_str());
+        let Some(raw) = val.get("content").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        match kind {
+            Some("USER_INPUT") => {
+                let cleaned = strip_user_request_tags(raw);
+                if !cleaned.is_empty() {
+                    all.push(RecentMessage {
+                        is_user: true,
+                        text: compact_preview(&cleaned, 280),
+                    });
+                }
+            }
+            Some("PLANNER_RESPONSE") => {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    all.push(RecentMessage {
+                        is_user: false,
+                        text: compact_preview(trimmed, 280),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    select_last_per_side(all, per_side)
+}
+
+fn find_pi_session_file(sessions_root: &Path, session_id: &str) -> Option<PathBuf> {
+    let mut files = Vec::new();
+    collect_jsonl_files(sessions_root, 0, &mut files);
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
+
+    for (_, path) in files {
+        if let Ok(file) = File::open(&path)
+            && let Some(Ok(first_line)) = BufReader::new(file).lines().next()
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&first_line)
+            && val.get("type").and_then(|v| v.as_str()) == Some("session")
+            && val.get("id").and_then(|v| v.as_str()) == Some(session_id)
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn read_pi_recent_messages(path: &Path, per_side: usize) -> Vec<RecentMessage> {
+    let Ok(file) = File::open(path) else {
+        return Vec::new();
+    };
+    let mut all = Vec::new();
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if val.get("type").and_then(|v| v.as_str()) != Some("message") {
+            continue;
+        }
+        let Some(msg) = val.get("message") else {
+            continue;
+        };
+        let is_user = match msg.get("role").and_then(|v| v.as_str()) {
+            Some("user") => true,
+            Some("assistant") => false,
+            _ => continue,
+        };
+        if let Some(text) = extract_pi_message_text(msg.get("content")) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                all.push(RecentMessage {
+                    is_user,
+                    text: compact_preview(trimmed, 280),
+                });
+            }
+        }
+    }
+    select_last_per_side(all, per_side)
+}
+
+fn strip_user_request_tags(raw: &str) -> String {
+    if let Some(start) = raw.find("<USER_REQUEST>") {
+        let after = &raw[start + "<USER_REQUEST>".len()..];
+        if let Some(end) = after.find("</USER_REQUEST>") {
+            return after[..end].trim().to_string();
+        }
+    }
+    raw.trim().to_string()
+}
+
+fn select_last_per_side(all: Vec<RecentMessage>, per_side: usize) -> Vec<RecentMessage> {
+    let mut keep = vec![false; all.len()];
+    let mut user_left = per_side;
+    let mut asst_left = per_side;
+    for (idx, msg) in all.iter().enumerate().rev() {
+        if msg.is_user && user_left > 0 {
+            keep[idx] = true;
+            user_left -= 1;
+        } else if !msg.is_user && asst_left > 0 {
+            keep[idx] = true;
+            asst_left -= 1;
+        }
+        if user_left == 0 && asst_left == 0 {
+            break;
+        }
+    }
+    all.into_iter()
+        .zip(keep)
+        .filter_map(|(msg, k)| k.then_some(msg))
+        .collect()
+}
+
 fn compact_preview(raw: &str, max_chars: usize) -> String {
     let single_line: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if single_line.is_empty() {
@@ -453,6 +608,78 @@ mod tests {
         let list = list_pi_sessions(&dir, 5);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].preview, "Telegram Bridge Polish");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_agy_recent_messages_keeps_last_two_per_side_in_order() {
+        let dir = std::env::temp_dir().join(format!("tg-agy-recent-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("transcript.jsonl");
+        fs::write(
+            &file,
+            concat!(
+                r#"{"type":"USER_INPUT","content":"<USER_REQUEST>\nmsg 1\n</USER_REQUEST>"}"#,
+                "\n",
+                r#"{"type":"PLANNER_RESPONSE","content":""}"#,
+                "\n",
+                r#"{"type":"PLANNER_RESPONSE","content":"reply 1"}"#,
+                "\n",
+                r#"{"type":"USER_INPUT","content":"<USER_REQUEST>\nmsg 2\n</USER_REQUEST>"}"#,
+                "\n",
+                r#"{"type":"PLANNER_RESPONSE","content":"reply 2"}"#,
+                "\n",
+                r#"{"type":"USER_INPUT","content":"<USER_REQUEST>\nmsg 3\n</USER_REQUEST>"}"#,
+                "\n",
+                r#"{"type":"PLANNER_RESPONSE","content":"reply 3"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let recent = read_agy_recent_messages(&file, 2);
+        assert_eq!(recent.len(), 4);
+        assert!(recent[0].is_user && recent[0].text == "msg 2");
+        assert!(!recent[1].is_user && recent[1].text == "reply 2");
+        assert!(recent[2].is_user && recent[2].text == "msg 3");
+        assert!(!recent[3].is_user && recent[3].text == "reply 3");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_pi_recent_messages_keeps_last_two_per_side() {
+        let dir = std::env::temp_dir().join(format!("tg-pi-recent-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sess.jsonl");
+        fs::write(
+            &file,
+            concat!(
+                r#"{"type":"session","id":"p1","cwd":"/tmp"}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"u1"}]}}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"a1"}]}}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"u2"}]}}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"a2"}]}}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"u3"}]}}"#,
+                "\n",
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"a3"}]}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let recent = read_pi_recent_messages(&file, 2);
+        assert_eq!(recent.len(), 4);
+        assert!(recent[0].is_user && recent[0].text == "u2");
+        assert!(!recent[1].is_user && recent[1].text == "a2");
+        assert!(recent[2].is_user && recent[2].text == "u3");
+        assert!(!recent[3].is_user && recent[3].text == "a3");
 
         let _ = fs::remove_dir_all(&dir);
     }

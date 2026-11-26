@@ -17,6 +17,7 @@ pub struct Attachment {
     pub file_name: Option<String>,
     pub mime_type: Option<String>,
     pub transcribe: bool,
+    pub extra_note: Option<String>,
 }
 
 pub fn extract_attachment(msg: &Message) -> Option<Attachment> {
@@ -27,6 +28,7 @@ pub fn extract_attachment(msg: &Message) -> Option<Attachment> {
             file_name: Some("voice.ogg".into()),
             mime_type: voice.mime_type.clone().or_else(|| Some("audio/ogg".into())),
             transcribe: true,
+            extra_note: None,
         });
     }
     if let Some(vn) = &msg.video_note {
@@ -36,6 +38,7 @@ pub fn extract_attachment(msg: &Message) -> Option<Attachment> {
             file_name: Some("video_note.mp4".into()),
             mime_type: Some("video/mp4".into()),
             transcribe: true,
+            extra_note: None,
         });
     }
     if let Some(audio) = &msg.audio {
@@ -45,6 +48,7 @@ pub fn extract_attachment(msg: &Message) -> Option<Attachment> {
             file_name: audio.file_name.clone(),
             mime_type: audio.mime_type.clone(),
             transcribe: true,
+            extra_note: None,
         });
     }
     if let Some(photos) = &msg.photo
@@ -59,6 +63,63 @@ pub fn extract_attachment(msg: &Message) -> Option<Attachment> {
             file_name: Some("photo.jpg".into()),
             mime_type: Some("image/jpeg".into()),
             transcribe: false,
+            extra_note: None,
+        });
+    }
+    if let Some(sticker) = &msg.sticker {
+        let mut meta = Vec::new();
+        if let Some(emoji) = sticker.emoji.as_deref().filter(|s| !s.is_empty()) {
+            meta.push(format!("emoji: {emoji}"));
+        }
+        if let Some(set) = sticker.set_name.as_deref().filter(|s| !s.is_empty()) {
+            meta.push(format!("set: \"{set}\""));
+        }
+        // Static stickers are .webp images; animated (.tgs) and video (.webm) stickers
+        // use their static thumbnail when available so vision models can inspect them directly.
+        let (file_id, file_name, mime_type) = if sticker.is_animated || sticker.is_video {
+            if let Some(thumb) = &sticker.thumbnail {
+                meta.push(if sticker.is_animated {
+                    "animated sticker preview frame".into()
+                } else {
+                    "video sticker preview frame".into()
+                });
+                (
+                    thumb.file_id.clone(),
+                    Some("sticker_thumb.webp".into()),
+                    Some("image/webp".into()),
+                )
+            } else if sticker.is_video {
+                (
+                    sticker.file_id.clone(),
+                    Some("sticker.webm".into()),
+                    Some("video/webm".into()),
+                )
+            } else {
+                (
+                    sticker.file_id.clone(),
+                    Some("sticker.tgs".into()),
+                    Some("application/x-tgsticker".into()),
+                )
+            }
+        } else {
+            (
+                sticker.file_id.clone(),
+                Some("sticker.webp".into()),
+                Some("image/webp".into()),
+            )
+        };
+        let extra_note = if meta.is_empty() {
+            None
+        } else {
+            Some(meta.join(", "))
+        };
+        return Some(Attachment {
+            file_id,
+            kind: "sticker",
+            file_name,
+            mime_type,
+            transcribe: false,
+            extra_note,
         });
     }
     if let Some(doc) = &msg.document {
@@ -68,6 +129,7 @@ pub fn extract_attachment(msg: &Message) -> Option<Attachment> {
             file_name: doc.file_name.clone(),
             mime_type: doc.mime_type.clone(),
             transcribe: false,
+            extra_note: None,
         });
     }
     if let Some(video) = &msg.video {
@@ -77,6 +139,7 @@ pub fn extract_attachment(msg: &Message) -> Option<Attachment> {
             file_name: video.file_name.clone().or_else(|| Some("video.mp4".into())),
             mime_type: video.mime_type.clone(),
             transcribe: false,
+            extra_note: None,
         });
     }
     None
@@ -247,10 +310,20 @@ pub fn build_media_prompt(
     saved_path: &Path,
     mime_type: Option<&str>,
     transcript: Option<&str>,
+    extra_note: Option<&str>,
 ) -> String {
-    let mime_suffix = mime_type
-        .map(|m| format!(" (mime: {m})"))
-        .unwrap_or_default();
+    let mut details = Vec::new();
+    if let Some(m) = mime_type {
+        details.push(format!("mime: {m}"));
+    }
+    if let Some(note) = extra_note.filter(|s| !s.trim().is_empty()) {
+        details.push(note.to_string());
+    }
+    let detail_suffix = if details.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", details.join("; "))
+    };
     let caption_clean = caption.map(str::trim).filter(|s| !s.is_empty());
 
     if let Some(text) = transcript {
@@ -261,7 +334,7 @@ pub fn build_media_prompt(
         }
         out.push_str(text);
         out.push_str(&format!(
-            "\n\n[Transcribed from Telegram {kind} saved at {}{mime_suffix}]",
+            "\n\n[Transcribed from Telegram {kind} saved at {}{detail_suffix}]",
             saved_path.display()
         ));
         return out;
@@ -269,11 +342,11 @@ pub fn build_media_prompt(
 
     match caption_clean {
         Some(cap) => format!(
-            "{cap}\n\n[Attached Telegram {kind}: {}{mime_suffix}. Inspect the file directly to answer.]",
+            "{cap}\n\n[Attached Telegram {kind}: {}{detail_suffix}. Inspect the file directly to answer.]",
             saved_path.display()
         ),
         None => format!(
-            "Lucky sent a Telegram {kind} without a caption: {}{mime_suffix}. Inspect it and respond appropriately.",
+            "Lucky sent a Telegram {kind} without a caption: {}{detail_suffix}. Inspect it and respond appropriately.",
             saved_path.display()
         ),
     }
@@ -374,6 +447,7 @@ mod tests {
             p,
             Some("application/pdf"),
             None,
+            None,
         );
         assert!(with_cap.contains("summarize this"));
         assert!(with_cap.contains("/tmp/a.pdf"));
@@ -384,8 +458,20 @@ mod tests {
             Path::new("/tmp/v.ogg"),
             Some("audio/ogg"),
             Some("check git status"),
+            None,
         );
         assert!(voice.starts_with("check git status"));
         assert!(voice.contains("/tmp/v.ogg"));
+
+        let sticker = build_media_prompt(
+            None,
+            "sticker",
+            Path::new("/tmp/s.webp"),
+            Some("image/webp"),
+            None,
+            Some("emoji: 😂, set: \"Cats\""),
+        );
+        assert!(sticker.contains("emoji: 😂"));
+        assert!(sticker.contains("/tmp/s.webp"));
     }
 }

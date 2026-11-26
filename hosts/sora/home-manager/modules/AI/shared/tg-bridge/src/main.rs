@@ -1,5 +1,6 @@
 mod backend;
 mod commands;
+mod format;
 mod media;
 mod sessions;
 mod state;
@@ -12,7 +13,9 @@ use commands::{Command, format_status, handle_backend, handle_cd, help_text, par
 use media::{
     Attachment, build_media_prompt, download_attachment, extract_attachment, transcribe_audio,
 };
-use sessions::{SessionInfo, list_favorite_sessions, list_recent_sessions, search_sessions};
+use sessions::{
+    SessionInfo, get_recent_messages, list_favorite_sessions, list_recent_sessions, search_sessions,
+};
 use state::{Backend, BridgeState};
 use std::fs;
 use std::io::Read;
@@ -113,7 +116,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Subcommands::Send { silent, message } => {
             let text = read_send_text(&message)?;
-            tg.send_message(chat_id, &text, silent).await?;
+            tg.send_markdown(chat_id, &text, silent).await?;
             Ok(())
         }
         Subcommands::Serve {
@@ -331,8 +334,10 @@ async fn handle_message(ctx: Arc<AppContext>, text: String) {
         return;
     }
 
-    enqueue_input(ctx, text, None, Duration::from_millis(1500)).await;
+    enqueue_input(ctx, text, None, DEBOUNCE_DELAY).await;
 }
+
+const DEBOUNCE_DELAY: Duration = Duration::from_millis(10_000);
 
 async fn handle_media_message(
     ctx: Arc<AppContext>,
@@ -383,22 +388,15 @@ async fn handle_media_message(
             None
         };
 
-        let has_text =
-            caption.as_deref().is_some_and(|c| !c.trim().is_empty()) || transcript.is_some();
-        let delay = if !has_text || media_group_id.is_some() {
-            Duration::from_millis(2500)
-        } else {
-            Duration::from_millis(1500)
-        };
-
         let chunk = build_media_prompt(
             caption.as_deref(),
             att.kind,
             &saved,
             att.mime_type.as_deref(),
             transcript.as_deref(),
+            att.extra_note.as_deref(),
         );
-        enqueue_input(ctx, chunk, media_group_id, delay).await;
+        enqueue_input(ctx, chunk, media_group_id, DEBOUNCE_DELAY).await;
     });
 }
 
@@ -533,7 +531,7 @@ async fn flush_pending_if_idle(ctx: Arc<AppContext>) {
                 Err(e) => format!("Error ({backend}): {e}"),
             };
 
-            if let Err(e) = ctx.tg.send_message(ctx.allowed_id, &reply, false).await {
+            if let Err(e) = ctx.tg.send_markdown(ctx.allowed_id, &reply, false).await {
                 eprintln!("tg-bridge: failed to send reply: {e}");
             }
 
@@ -635,7 +633,7 @@ async fn handle_resume(ctx: Arc<AppContext>, arg: Option<&str>) {
                 Some(info) => apply_session_selection(&ctx, info).await,
                 None => format!("No {backend} session #{idx}. Send /resume to browse sessions."),
             };
-            if let Err(e) = ctx.tg.send_message(ctx.allowed_id, &reply, false).await {
+            if let Err(e) = ctx.tg.send_markdown(ctx.allowed_id, &reply, false).await {
                 eprintln!("tg-bridge: failed to send /resume reply: {e}");
             }
             return;
@@ -1016,7 +1014,7 @@ async fn handle_callback_query(ctx: Arc<AppContext>, cq: CallbackQuery) {
     };
 
     let _ = ctx.tg.answer_callback_query(&cq.id, Some("Switched")).await;
-    if let Err(e) = ctx.tg.send_message(ctx.allowed_id, &reply, false).await {
+    if let Err(e) = ctx.tg.send_markdown(ctx.allowed_id, &reply, false).await {
         eprintln!("tg-bridge: failed to send callback confirmation: {e}");
     }
 }
@@ -1059,12 +1057,26 @@ async fn apply_session_selection(ctx: &AppContext, info: &SessionInfo) -> String
     if let Err(e) = st.save(&ctx.state_path) {
         eprintln!("tg-bridge: failed to save state: {e}");
     }
-    format!(
-        "Resumed {} session {}\nWorkdir: {}",
+    let workdir_display = st.workdir.display().to_string();
+    drop(st);
+
+    let mut out = format!(
+        "Resumed **{}** session `{}`\nWorkdir: `{}`",
         info.backend,
         info.short_id(),
-        st.workdir.display()
-    )
+        workdir_display
+    );
+
+    let recent = get_recent_messages(info.backend, &info.id, 2);
+    if !recent.is_empty() {
+        out.push_str("\n\n**Last messages:**");
+        for msg in recent {
+            let speaker = if msg.is_user { "Lucky" } else { "Ciel" };
+            out.push_str(&format!("\n**{speaker}:** {}", msg.text));
+        }
+    }
+
+    out
 }
 
 fn load_token(auth: &AuthArgs) -> Result<String> {

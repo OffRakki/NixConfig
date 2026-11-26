@@ -48,6 +48,19 @@ pub struct Message {
     pub document: Option<Document>,
     pub video: Option<Video>,
     pub video_note: Option<VideoNote>,
+    pub sticker: Option<Sticker>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Sticker {
+    pub file_id: String,
+    #[serde(default)]
+    pub is_animated: bool,
+    #[serde(default)]
+    pub is_video: bool,
+    pub emoji: Option<String>,
+    pub set_name: Option<String>,
+    pub thumbnail: Option<PhotoSize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -130,6 +143,8 @@ struct SendMessageReq<'a> {
     text: &'a str,
     disable_notification: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    parse_mode: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     reply_markup: Option<&'a InlineKeyboardMarkup>,
 }
 
@@ -189,7 +204,13 @@ impl TelegramClient {
     }
 
     pub async fn send_message(&self, chat_id: i64, text: &str, silent: bool) -> Result<()> {
-        self.send_message_inner(chat_id, text, silent, None).await
+        self.send_message_inner(chat_id, text, silent, None, false)
+            .await
+    }
+
+    pub async fn send_markdown(&self, chat_id: i64, text: &str, silent: bool) -> Result<()> {
+        self.send_message_inner(chat_id, text, silent, None, true)
+            .await
     }
 
     pub async fn send_message_with_keyboard(
@@ -198,7 +219,7 @@ impl TelegramClient {
         text: &str,
         keyboard: &InlineKeyboardMarkup,
     ) -> Result<()> {
-        self.send_message_inner(chat_id, text, false, Some(keyboard))
+        self.send_message_inner(chat_id, text, false, Some(keyboard), false)
             .await
     }
 
@@ -208,41 +229,69 @@ impl TelegramClient {
         text: &str,
         silent: bool,
         keyboard: Option<&InlineKeyboardMarkup>,
+        as_markdown: bool,
     ) -> Result<()> {
-        let chunks = split_message(text, MAX_CHUNK_CHARS);
+        let max_len = if as_markdown { 3400 } else { MAX_CHUNK_CHARS };
+        let chunks = split_message(text, max_len);
         let last_idx = chunks.len().saturating_sub(1);
         for (idx, chunk) in chunks.into_iter().enumerate() {
-            let req = SendMessageReq {
-                chat_id,
-                text: &chunk,
-                disable_notification: silent,
-                reply_markup: if idx == last_idx { keyboard } else { None },
-            };
-            let resp = self
-                .http
-                .post(self.endpoint("sendMessage"))
-                .json(&req)
-                .send()
-                .await
-                .map_err(|e| {
-                    anyhow!(
-                        "telegram sendMessage request failed: {}",
-                        sanitize_error(&e)
-                    )
-                })?;
-
-            let status = resp.status();
-            let body: ApiResponse<serde_json::Value> = resp
-                .json()
-                .await
-                .map_err(|e| anyhow!("telegram sendMessage decode failed ({status}): {e}"))?;
-
-            if !body.ok {
-                return Err(anyhow!(
-                    "telegram sendMessage error ({status}): {}",
-                    body.description.unwrap_or_else(|| "unknown error".into())
-                ));
+            let markup = if idx == last_idx { keyboard } else { None };
+            if as_markdown {
+                let html = crate::format::markdown_to_telegram_html(&chunk);
+                if html.chars().count() <= 4096
+                    && self
+                        .post_send_message(chat_id, &html, silent, Some("HTML"), markup)
+                        .await
+                        .is_ok()
+                {
+                    continue;
+                }
             }
+            self.post_send_message(chat_id, &chunk, silent, None, markup)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn post_send_message(
+        &self,
+        chat_id: i64,
+        text: &str,
+        silent: bool,
+        parse_mode: Option<&str>,
+        keyboard: Option<&InlineKeyboardMarkup>,
+    ) -> Result<()> {
+        let req = SendMessageReq {
+            chat_id,
+            text,
+            disable_notification: silent,
+            parse_mode,
+            reply_markup: keyboard,
+        };
+        let resp = self
+            .http
+            .post(self.endpoint("sendMessage"))
+            .json(&req)
+            .send()
+            .await
+            .map_err(|e| {
+                anyhow!(
+                    "telegram sendMessage request failed: {}",
+                    sanitize_error(&e)
+                )
+            })?;
+
+        let status = resp.status();
+        let body: ApiResponse<serde_json::Value> = resp
+            .json()
+            .await
+            .map_err(|e| anyhow!("telegram sendMessage decode failed ({status}): {e}"))?;
+
+        if !body.ok {
+            return Err(anyhow!(
+                "telegram sendMessage error ({status}): {}",
+                body.description.unwrap_or_else(|| "unknown error".into())
+            ));
         }
         Ok(())
     }
