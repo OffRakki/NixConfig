@@ -14,7 +14,8 @@ use commands::{
     parse_command,
 };
 use media::{
-    Attachment, build_media_prompt, download_attachment, extract_attachment, transcribe_audio,
+    Attachment, MAX_UPLOAD_DOC_BYTES, MAX_UPLOAD_PHOTO_BYTES, build_media_prompt,
+    download_attachment, extract_attachment, transcribe_audio, validate_upload_path,
 };
 use sessions::{
     SessionInfo, get_recent_messages, list_favorite_sessions, list_recent_sessions, search_sessions,
@@ -76,13 +77,21 @@ enum Subcommands {
         #[arg(long, env = "TG_BRIDGE_PI_BIN", default_value = "pi")]
         pi_bin: String,
     },
-    /// Send a notification message to the allowlisted chat
+    /// Send a notification message, photo, or file to the allowlisted chat
     Send {
         /// Send silently without notification sound
         #[arg(long)]
         silent: bool,
 
-        /// Message text (reads stdin if omitted or "-")
+        /// Send a photo image (compressed preview, max 10 MB)
+        #[arg(long, conflicts_with = "file")]
+        photo: Option<PathBuf>,
+
+        /// Send an arbitrary file/document (uncompressed, max 50 MB)
+        #[arg(long, conflicts_with = "photo")]
+        file: Option<PathBuf>,
+
+        /// Message text or optional caption (reads stdin if omitted or "-" for text-only sends)
         message: Vec<String>,
     },
 }
@@ -117,9 +126,26 @@ async fn main() -> Result<()> {
     let tg = TelegramClient::new(token)?;
 
     match cli.command {
-        Subcommands::Send { silent, message } => {
-            let text = read_send_text(&message)?;
-            tg.send_markdown(chat_id, &text, silent).await?;
+        Subcommands::Send {
+            silent,
+            photo,
+            file,
+            message,
+        } => {
+            if let Some(photo_path) = photo {
+                let safe = validate_upload_path(&photo_path, MAX_UPLOAD_PHOTO_BYTES)?;
+                let caption = (!message.is_empty()).then(|| message.join(" "));
+                tg.send_photo(chat_id, &safe, caption.as_deref(), silent)
+                    .await?;
+            } else if let Some(file_path) = file {
+                let safe = validate_upload_path(&file_path, MAX_UPLOAD_DOC_BYTES)?;
+                let caption = (!message.is_empty()).then(|| message.join(" "));
+                tg.send_document(chat_id, &safe, caption.as_deref(), silent)
+                    .await?;
+            } else {
+                let text = read_send_text(&message)?;
+                tg.send_markdown(chat_id, &text, silent).await?;
+            }
             Ok(())
         }
         Subcommands::Serve {

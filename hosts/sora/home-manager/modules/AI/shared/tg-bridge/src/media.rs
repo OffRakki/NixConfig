@@ -353,6 +353,116 @@ pub fn build_media_prompt(
     }
 }
 
+pub const MAX_UPLOAD_PHOTO_BYTES: u64 = 10 * 1024 * 1024;
+pub const MAX_UPLOAD_DOC_BYTES: u64 = 50 * 1024 * 1024;
+
+/// Validates an outbound upload path before reading any bytes.
+/// Canonicalizes symlinks first so symlinked secret files cannot bypass checks.
+pub fn validate_upload_path(raw: &Path, max_bytes: u64) -> Result<PathBuf> {
+    let canonical = fs::canonicalize(raw)
+        .with_context(|| format!("file not found or inaccessible: {}", raw.display()))?;
+    let meta = fs::metadata(&canonical)
+        .with_context(|| format!("failed to stat {}", canonical.display()))?;
+    if !meta.is_file() {
+        return Err(anyhow!(
+            "refusing to upload non-regular file: {}",
+            canonical.display()
+        ));
+    }
+    if is_blocked_secret_path(&canonical) {
+        return Err(anyhow!(
+            "blocked: refusing to upload sensitive/secret file {}",
+            canonical.display()
+        ));
+    }
+    if meta.len() == 0 {
+        return Err(anyhow!(
+            "refusing to upload empty file: {}",
+            canonical.display()
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(anyhow!(
+            "file {} is {} bytes (exceeds Telegram limit of {} bytes)",
+            canonical.display(),
+            meta.len(),
+            max_bytes
+        ));
+    }
+    Ok(canonical)
+}
+
+pub fn is_blocked_secret_path(canonical: &Path) -> bool {
+    let blocked_abs = [
+        "/run/secrets",
+        "/etc/shadow",
+        "/etc/gshadow",
+        "/etc/ssh",
+        "/persist/etc/ssh",
+        "/proc",
+    ];
+    for prefix in blocked_abs {
+        if canonical.starts_with(prefix) {
+            return true;
+        }
+    }
+
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let blocked_rel = [
+            ".ssh",
+            ".gnupg",
+            ".config/gh",
+            ".config/sops",
+            ".local/share/keyrings",
+            "sync/sops",
+            ".gemini/antigravity-cli/antigravity-oauth-token",
+            ".pi/agent/auth.json",
+        ];
+        for rel in blocked_rel {
+            if canonical.starts_with(home.join(rel)) {
+                return true;
+            }
+        }
+    }
+
+    let Some(name) = canonical.file_name().and_then(|n| n.to_str()) else {
+        return true;
+    };
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "private.yaml"
+            | "secrets.yaml"
+            | "keys.txt"
+            | ".env"
+            | "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+            | "auth.json"
+            | "credentials.json"
+            | ".netrc"
+    ) {
+        return true;
+    }
+    if lower.starts_with(".env.")
+        || lower.ends_with(".sops.yaml")
+        || lower.ends_with(".sops.yml")
+        || lower.ends_with(".sops.json")
+        || lower.ends_with(".age")
+        || lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
+        || (lower.contains("secret") && lower.ends_with(".yaml"))
+        || (lower.contains("credential") && lower.ends_with(".json"))
+        || (lower.contains("token") && lower.ends_with(".json"))
+    {
+        return true;
+    }
+    false
+}
+
 fn clean_whisper_output(raw: &str) -> String {
     raw.lines()
         .map(str::trim)
@@ -474,5 +584,24 @@ mod tests {
         );
         assert!(sticker.contains("emoji: 😂"));
         assert!(sticker.contains("/tmp/s.webp"));
+    }
+
+    #[test]
+    fn blocked_secret_path_rejects_sensitive_files_and_allows_normal_ones() {
+        assert!(is_blocked_secret_path(Path::new(
+            "/run/secrets/telegramBotToken"
+        )));
+        assert!(is_blocked_secret_path(Path::new(
+            "/home/rakki/Projects/NixConfig/hosts/sora/home-manager/modules/AI/shared/private.yaml"
+        )));
+        assert!(is_blocked_secret_path(Path::new(
+            "/home/rakki/Projects/NixConfig/secrets.yaml"
+        )));
+        assert!(is_blocked_secret_path(Path::new("/tmp/.env.production")));
+        assert!(is_blocked_secret_path(Path::new("/tmp/server.key")));
+        assert!(is_blocked_secret_path(Path::new("/tmp/id_ed25519")));
+
+        assert!(!is_blocked_secret_path(Path::new("/tmp/screenshot.png")));
+        assert!(!is_blocked_secret_path(Path::new("/home/rakki/report.pdf")));
     }
 }

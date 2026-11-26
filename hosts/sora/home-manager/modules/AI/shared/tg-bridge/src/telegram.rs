@@ -249,6 +249,139 @@ impl TelegramClient {
         self.send_markdown(chat_id, reply, silent).await
     }
 
+    pub async fn send_photo(
+        &self,
+        chat_id: i64,
+        path: &std::path::Path,
+        caption: Option<&str>,
+        silent: bool,
+    ) -> Result<()> {
+        self.send_multipart_file("sendPhoto", "photo", chat_id, path, caption, silent)
+            .await
+    }
+
+    pub async fn send_document(
+        &self,
+        chat_id: i64,
+        path: &std::path::Path,
+        caption: Option<&str>,
+        silent: bool,
+    ) -> Result<()> {
+        self.send_multipart_file("sendDocument", "document", chat_id, path, caption, silent)
+            .await
+    }
+
+    async fn send_multipart_file(
+        &self,
+        method: &str,
+        field_name: &'static str,
+        chat_id: i64,
+        path: &std::path::Path,
+        caption: Option<&str>,
+        silent: bool,
+    ) -> Result<()> {
+        let bytes =
+            std::fs::read(path).map_err(|e| anyhow!("failed to read {}: {e}", path.display()))?;
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+
+        let cap_clean = caption.map(str::trim).filter(|s| !s.is_empty());
+
+        // Try HTML-formatted caption first (up to Telegram's 1024-char caption cap).
+        if let Some(cap) = cap_clean {
+            let html = crate::format::markdown_to_telegram_html(cap);
+            if html.chars().count() <= 1024
+                && self
+                    .post_multipart(
+                        method,
+                        field_name,
+                        chat_id,
+                        bytes.clone(),
+                        &file_name,
+                        Some(&html),
+                        Some("HTML"),
+                        silent,
+                    )
+                    .await
+                    .is_ok()
+            {
+                return Ok(());
+            }
+        }
+
+        // Plain fallback (truncating caption cleanly to 1024 chars if needed).
+        let plain_cap = cap_clean.map(|c| {
+            if c.chars().count() <= 1024 {
+                c.to_string()
+            } else {
+                let cut: String = c.chars().take(1023).collect();
+                format!("{cut}…")
+            }
+        });
+        self.post_multipart(
+            method,
+            field_name,
+            chat_id,
+            bytes,
+            &file_name,
+            plain_cap.as_deref(),
+            None,
+            silent,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn post_multipart(
+        &self,
+        method: &str,
+        field_name: &'static str,
+        chat_id: i64,
+        bytes: Vec<u8>,
+        file_name: &str,
+        caption: Option<&str>,
+        parse_mode: Option<&str>,
+        silent: bool,
+    ) -> Result<()> {
+        let part = reqwest::multipart::Part::bytes(bytes).file_name(file_name.to_string());
+        let mut form = reqwest::multipart::Form::new()
+            .text("chat_id", chat_id.to_string())
+            .text("disable_notification", silent.to_string())
+            .part(field_name, part);
+        if let Some(cap) = caption {
+            form = form.text("caption", cap.to_string());
+        }
+        if let Some(pm) = parse_mode {
+            form = form.text("parse_mode", pm.to_string());
+        }
+
+        let resp = self
+            .http
+            .post(self.endpoint(method))
+            .timeout(Duration::from_secs(120))
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| anyhow!("telegram {method} request failed: {}", sanitize_error(&e)))?;
+
+        let status = resp.status();
+        let body: ApiResponse<serde_json::Value> = resp
+            .json()
+            .await
+            .map_err(|e| anyhow!("telegram {method} decode failed ({status}): {e}"))?;
+
+        if !body.ok {
+            return Err(anyhow!(
+                "telegram {method} error ({status}): {}",
+                body.description.unwrap_or_else(|| "unknown error".into())
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn send_message_with_keyboard(
         &self,
         chat_id: i64,

@@ -193,6 +193,7 @@ load the `security-sweep` skill and execute its checklist. No exceptions.
 - **`bili`** — `billion-context` context-compression proxy (load `context-compression`)
 - **`ollama-check`** — Inspect Sora's local Ollama models, context allocation, and VRAM (load `ollama`)
 - **`agent-browser`** + **`chromium`** — Headless/interactive browser automation (load `browser`)
+- **`tg-send`** — Send text (`tg-send "msg"`), photos (`tg-send --photo <path> [caption]`), or files (`tg-send --file <path> [caption]`) to Lucky's Telegram (secret paths hard-blocked)
 
 # Shared skill routing — load before answering
 
