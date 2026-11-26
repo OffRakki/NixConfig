@@ -426,7 +426,7 @@ fn read_agy_recent_messages(transcript_path: &Path, per_side: usize) -> Vec<Rece
     select_last_per_side(all, per_side)
 }
 
-fn find_pi_session_file(sessions_root: &Path, session_id: &str) -> Option<PathBuf> {
+pub fn find_pi_session_file(sessions_root: &Path, session_id: &str) -> Option<PathBuf> {
     let mut files = Vec::new();
     collect_jsonl_files(sessions_root, 0, &mut files);
     files.sort_by_key(|f| std::cmp::Reverse(f.0));

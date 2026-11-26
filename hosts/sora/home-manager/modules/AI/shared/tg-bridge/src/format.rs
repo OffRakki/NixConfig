@@ -1,3 +1,22 @@
+/// Formats a reasoning/thinking trace as a Telegram collapsible `<blockquote expandable>` box.
+pub fn format_thinking_blockquote(thinking: &str) -> Option<String> {
+    let trimmed = thinking.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    const MAX_THINKING_CHARS: usize = 1600;
+    let body = if trimmed.chars().count() <= MAX_THINKING_CHARS {
+        trimmed.to_string()
+    } else {
+        let cut: String = trimmed.chars().take(MAX_THINKING_CHARS).collect();
+        format!("{cut}…")
+    };
+    Some(format!(
+        "<blockquote expandable>💭 <b>Thinking</b>\n{}</blockquote>",
+        escape_html(&body)
+    ))
+}
+
 /// Converts standard Markdown (as produced by LLMs) into Telegram-compatible HTML.
 ///
 /// Telegram's HTML parse mode supports: `<b>`, `<i>`, `<s>`, `<code>`, `<pre>`,
@@ -361,5 +380,14 @@ mod tests {
             html,
             "* item one with &lt;script&gt;\n* <s>strike</s> and <i>ital</i>"
         );
+    }
+
+    #[test]
+    fn formats_expandable_thinking_blockquote() {
+        assert_eq!(format_thinking_blockquote("   "), None);
+        let box_html = format_thinking_blockquote("check <tag> & logic").unwrap();
+        assert!(box_html.starts_with("<blockquote expandable>💭 <b>Thinking</b>\n"));
+        assert!(box_html.contains("check &lt;tag&gt; &amp; logic"));
+        assert!(box_html.ends_with("</blockquote>"));
     }
 }

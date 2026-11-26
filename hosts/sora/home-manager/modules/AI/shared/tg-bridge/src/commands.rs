@@ -7,6 +7,8 @@ pub enum Command {
     Help,
     Status,
     Backend(Option<String>),
+    Thinking(Option<String>),
+    Trace(Option<String>),
     Resume(Option<String>),
     Fav,
     New,
@@ -36,6 +38,8 @@ pub fn parse_command(text: &str) -> Option<Command> {
         "/help" | "/start" => Command::Help,
         "/status" => Command::Status,
         "/backend" => Command::Backend(arg),
+        "/thinking" | "/effort" => Command::Thinking(arg),
+        "/trace" => Command::Trace(arg),
         "/resume" | "/sessions" | "/switch" => Command::Resume(arg),
         "/fav" | "/favorite" | "/star" => Command::Fav,
         "/new" => Command::New,
@@ -47,30 +51,111 @@ pub fn parse_command(text: &str) -> Option<Command> {
 
 pub fn help_text() -> &'static str {
     "Commands:\n\
-     /status - show backend, session, workdir, and state\n\
+     /status - show backend, session, workdir, thinking, and state\n\
      /resume [query|#|id] - browse Agy/Pi/Favs tabs, search, or resume a session\n\
      /fav - star or unstar the current active session\n\
+     /thinking [default|off|minimal|low|medium|high|xhigh|max] - set reasoning effort\n\
+     /trace [on|off] - toggle collapsible thinking trace above replies\n\
      /backend [agy|pi] - show or switch AI backend\n\
      /new - start a fresh conversation/session for the active backend\n\
      /cd <path> - change working directory\n\
-     /cancel - abort the currently running prompt\n\
+     /cancel - abort the currently running prompt and clear queue\n\
      /help - show this message"
 }
 
 pub fn format_status(state: &BridgeState, busy: bool, uptime: Duration) -> String {
     let session = state.active_session().unwrap_or("(new)");
+    let thinking = state
+        .thinking_level
+        .as_deref()
+        .unwrap_or("default (medium)");
+    let trace = if state.show_thinking { "on" } else { "off" };
     let secs = uptime.as_secs();
     let hours = secs / 3600;
     let mins = (secs % 3600) / 60;
     format!(
-        "Backend: {}\nSession: {}\nWorkdir: {}\nState: {}\nUptime: {}h {}m",
+        "Backend: {}\nSession: {}\nThinking: {} (trace: {})\nWorkdir: {}\nState: {}\nUptime: {}h {}m",
         state.backend,
         session,
+        thinking,
+        trace,
         state.workdir.display(),
         if busy { "running" } else { "idle" },
         hours,
         mins
     )
+}
+
+pub fn handle_thinking(state: &mut BridgeState, arg: Option<&str>) -> (String, bool) {
+    let Some(raw) = arg else {
+        let cur = state
+            .thinking_level
+            .as_deref()
+            .unwrap_or("default (medium)");
+        let trace = if state.show_thinking { "on" } else { "off" };
+        return (
+            format!(
+                "Thinking effort: {cur} (trace: {trace})\nUse /thinking default|off|minimal|low|medium|high|xhigh|max or /trace on|off"
+            ),
+            false,
+        );
+    };
+
+    let lower = raw.trim().to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("trace") {
+        let sub = rest.trim();
+        return handle_trace(state, (!sub.is_empty()).then_some(sub));
+    }
+
+    match lower.as_str() {
+        "default" | "reset" => {
+            state.thinking_level = None;
+            (
+                "Thinking effort reset to harness default (medium).".into(),
+                true,
+            )
+        }
+        "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => {
+            state.thinking_level = Some(lower.clone());
+            let note = if matches!(lower.as_str(), "off" | "minimal") {
+                " (note: agy floors this to low)"
+            } else {
+                ""
+            };
+            (format!("Thinking effort set to {lower}{note}."), true)
+        }
+        _ => (
+            format!(
+                "Unknown thinking level '{raw}'. Valid: default, off, minimal, low, medium, high, xhigh, max."
+            ),
+            false,
+        ),
+    }
+}
+
+pub fn handle_trace(state: &mut BridgeState, arg: Option<&str>) -> (String, bool) {
+    match arg.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None => {
+            state.show_thinking = !state.show_thinking;
+            let status = if state.show_thinking { "on" } else { "off" };
+            (
+                format!("Collapsible thinking trace toggled {status}."),
+                true,
+            )
+        }
+        Some("on" | "true" | "1" | "yes") => {
+            state.show_thinking = true;
+            ("Collapsible thinking trace enabled.".into(), true)
+        }
+        Some("off" | "false" | "0" | "no") => {
+            state.show_thinking = false;
+            ("Collapsible thinking trace disabled.".into(), true)
+        }
+        Some(other) => (
+            format!("Unknown trace setting '{other}'. Use /trace on or /trace off."),
+            false,
+        ),
+    }
 }
 
 pub fn handle_backend(state: &mut BridgeState, arg: Option<&str>) -> (String, bool) {
@@ -169,5 +254,28 @@ mod tests {
         let (_, changed) = handle_backend(&mut state, Some("bogus"));
         assert!(!changed);
         assert_eq!(state.backend, Backend::Pi);
+    }
+
+    #[test]
+    fn handle_thinking_and_trace_update_state() {
+        let mut state = BridgeState::default();
+        assert_eq!(state.thinking_level, None);
+        assert!(state.show_thinking);
+
+        let (_, changed) = handle_thinking(&mut state, Some("high"));
+        assert!(changed);
+        assert_eq!(state.thinking_level.as_deref(), Some("high"));
+
+        let (_, changed) = handle_thinking(&mut state, Some("default"));
+        assert!(changed);
+        assert_eq!(state.thinking_level, None);
+
+        let (_, changed) = handle_trace(&mut state, Some("off"));
+        assert!(changed);
+        assert!(!state.show_thinking);
+
+        let (_, changed) = handle_thinking(&mut state, Some("trace on"));
+        assert!(changed);
+        assert!(state.show_thinking);
     }
 }

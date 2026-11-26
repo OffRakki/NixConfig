@@ -213,6 +213,42 @@ impl TelegramClient {
             .await
     }
 
+    pub async fn send_reply_with_thinking(
+        &self,
+        chat_id: i64,
+        thinking: Option<&str>,
+        reply: &str,
+        silent: bool,
+    ) -> Result<()> {
+        let Some(thinking_html) = thinking.and_then(crate::format::format_thinking_blockquote)
+        else {
+            return self.send_markdown(chat_id, reply, silent).await;
+        };
+
+        let chunks = split_message(reply, 3400);
+        if let Some(first) = chunks.first() {
+            let first_html = crate::format::markdown_to_telegram_html(first);
+            let combined = format!("{thinking_html}\n\n{first_html}");
+            if combined.chars().count() <= 4096
+                && self
+                    .post_send_message(chat_id, &combined, silent, Some("HTML"), None)
+                    .await
+                    .is_ok()
+            {
+                for chunk in chunks.iter().skip(1) {
+                    self.send_markdown(chat_id, chunk, silent).await?;
+                }
+                return Ok(());
+            }
+        }
+
+        // If combined exceeds 4096 chars (or fails HTML), send thinking box separately first.
+        let _ = self
+            .post_send_message(chat_id, &thinking_html, true, Some("HTML"), None)
+            .await;
+        self.send_markdown(chat_id, reply, silent).await
+    }
+
     pub async fn send_message_with_keyboard(
         &self,
         chat_id: i64,

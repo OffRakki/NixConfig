@@ -46,6 +46,14 @@ pub struct BridgeState {
     pub last_update_id: Option<i64>,
     #[serde(default)]
     pub favorites: BTreeSet<String>,
+    #[serde(default)]
+    pub thinking_level: Option<String>,
+    #[serde(default = "default_true")]
+    pub show_thinking: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_workdir() -> PathBuf {
@@ -65,6 +73,8 @@ impl Default for BridgeState {
             workdir: default_workdir(),
             last_update_id: None,
             favorites: BTreeSet::new(),
+            thinking_level: None,
+            show_thinking: true,
         }
     }
 }
@@ -153,6 +163,8 @@ mod tests {
             workdir: PathBuf::from("/tmp"),
             last_update_id: Some(99),
             favorites: BTreeSet::new(),
+            thinking_level: Some("high".into()),
+            show_thinking: true,
         };
         assert!(state.toggle_favorite(Backend::Agy, "conv-123"));
         assert!(

@@ -1,7 +1,10 @@
+use crate::sessions::find_pi_session_file;
 use crate::state::Backend;
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
-use std::path::Path;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
 use tokio::sync::oneshot;
@@ -16,6 +19,7 @@ pub struct RunnerConfig {
 pub struct RunOutcome {
     pub response: String,
     pub session_id: Option<String>,
+    pub thinking: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -30,10 +34,21 @@ pub async fn run_prompt(
     cfg: &RunnerConfig,
     backend: Backend,
     session_id: Option<&str>,
+    thinking_level: Option<&str>,
     workdir: &Path,
     prompt: &str,
     mut cancel_rx: oneshot::Receiver<()>,
 ) -> Result<RunOutcome> {
+    let pre_lines = match (backend, session_id) {
+        (Backend::Agy, Some(id)) => agy_transcript_path(id)
+            .map(|p| count_file_lines(&p))
+            .unwrap_or(0),
+        (Backend::Pi, Some(id)) => pi_session_path(id)
+            .map(|p| count_file_lines(&p))
+            .unwrap_or(0),
+        _ => 0,
+    };
+
     let (mut cmd, active_session_id) = match backend {
         Backend::Agy => {
             let mut c = Command::new(&cfg.agy_bin);
@@ -41,6 +56,13 @@ pub async fn run_prompt(
                 .arg("json")
                 .arg("--mode")
                 .arg("auto");
+            if let Some(level) = thinking_level {
+                let agy_effort = match level {
+                    "off" | "minimal" => "low",
+                    other => other,
+                };
+                c.arg("--effort").arg(agy_effort);
+            }
             if let Some(conv) = session_id {
                 c.arg("--conversation").arg(conv);
             }
@@ -56,9 +78,11 @@ pub async fn run_prompt(
                 .arg("--mode")
                 .arg("text")
                 .arg("--session-id")
-                .arg(&sid)
-                .arg("--")
-                .arg(prompt);
+                .arg(&sid);
+            if let Some(level) = thinking_level {
+                c.arg("--thinking").arg(level);
+            }
+            c.arg("--").arg(prompt);
             (c, Some(sid))
         }
     };
@@ -118,11 +142,116 @@ pub async fn run_prompt(
     }
 
     match backend {
-        Backend::Agy => parse_agy_output(&stdout, active_session_id),
-        Backend::Pi => Ok(RunOutcome {
-            response: normalize_response(&stdout),
-            session_id: active_session_id,
-        }),
+        Backend::Agy => {
+            let mut outcome = parse_agy_output(&stdout, active_session_id)?;
+            if let Some(ref cid) = outcome.session_id
+                && let Some(path) = agy_transcript_path(cid)
+            {
+                outcome.thinking = read_agy_thinking_since(&path, pre_lines);
+            }
+            Ok(outcome)
+        }
+        Backend::Pi => {
+            let thinking = active_session_id
+                .as_deref()
+                .and_then(pi_session_path)
+                .and_then(|p| read_pi_thinking_since(&p, pre_lines));
+            Ok(RunOutcome {
+                response: normalize_response(&stdout),
+                session_id: active_session_id,
+                thinking,
+            })
+        }
+    }
+}
+
+fn agy_transcript_path(session_id: &str) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    Some(
+        home.join(".gemini/antigravity-cli/brain")
+            .join(session_id)
+            .join(".system_generated/logs/transcript.jsonl"),
+    )
+}
+
+fn pi_session_path(session_id: &str) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    find_pi_session_file(&home.join(".pi/agent/sessions"), session_id)
+}
+
+fn count_file_lines(path: &Path) -> usize {
+    let Ok(file) = File::open(path) else {
+        return 0;
+    };
+    BufReader::new(file).lines().count()
+}
+
+fn read_agy_thinking_since(path: &Path, skip_lines: usize) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut parts = Vec::new();
+    for line in BufReader::new(file)
+        .lines()
+        .skip(skip_lines)
+        .map_while(Result::ok)
+    {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if val.get("type").and_then(|v| v.as_str()) == Some("PLANNER_RESPONSE")
+            && let Some(t) = val
+                .get("thinking")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            parts.push(t.to_string());
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n\n"))
+    }
+}
+
+fn read_pi_thinking_since(path: &Path, skip_lines: usize) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut parts = Vec::new();
+    for line in BufReader::new(file)
+        .lines()
+        .skip(skip_lines)
+        .map_while(Result::ok)
+    {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if val.get("type").and_then(|v| v.as_str()) != Some("message") {
+            continue;
+        }
+        let Some(msg) = val.get("message") else {
+            continue;
+        };
+        if msg.get("role").and_then(|v| v.as_str()) != Some("assistant") {
+            continue;
+        }
+        if let Some(arr) = msg.get("content").and_then(|v| v.as_array()) {
+            for item in arr {
+                if item.get("type").and_then(|v| v.as_str()) == Some("thinking")
+                    && let Some(t) = item
+                        .get("thinking")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    parts.push(t.to_string());
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n\n"))
     }
 }
 
@@ -155,6 +284,7 @@ fn parse_agy_output(stdout: &str, fallback_session: Option<String>) -> Result<Ru
     Ok(RunOutcome {
         response,
         session_id: parsed.conversation_id.or(fallback_session),
+        thinking: None,
     })
 }
 
@@ -190,6 +320,7 @@ mod tests {
             RunOutcome {
                 response: "pong".into(),
                 session_id: Some("abc-123".into()),
+                thinking: None,
             }
         );
     }

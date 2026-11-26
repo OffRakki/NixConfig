@@ -9,7 +9,10 @@ mod telegram;
 use anyhow::{Context, Result, anyhow};
 use backend::{RunnerConfig, run_prompt};
 use clap::{Args, Parser, Subcommand};
-use commands::{Command, format_status, handle_backend, handle_cd, help_text, parse_command};
+use commands::{
+    Command, format_status, handle_backend, handle_cd, handle_thinking, handle_trace, help_text,
+    parse_command,
+};
 use media::{
     Attachment, build_media_prompt, download_attachment, extract_attachment, transcribe_audio,
 };
@@ -153,6 +156,11 @@ async fn serve_loop(ctx: Arc<AppContext>) -> Result<()> {
         .set_my_commands(&[
             ("resume", "Browse Agy/Pi/Favs sessions or search"),
             ("fav", "Star or unstar the active session"),
+            (
+                "thinking",
+                "Set reasoning effort (default|low|medium|high|max)",
+            ),
+            ("trace", "Toggle collapsible thinking trace (on|off)"),
             ("status", "Show backend, session, workdir, and state"),
             ("backend", "Switch between agy and pi"),
             ("new", "Start a fresh session"),
@@ -249,6 +257,22 @@ async fn handle_message(ctx: Arc<AppContext>, text: String) {
             Command::Backend(arg) => {
                 let mut st = ctx.state.lock().await;
                 let (msg, changed) = handle_backend(&mut st, arg.as_deref());
+                if changed && let Err(e) = st.save(&ctx.state_path) {
+                    eprintln!("tg-bridge: failed to save state: {e}");
+                }
+                msg
+            }
+            Command::Thinking(arg) => {
+                let mut st = ctx.state.lock().await;
+                let (msg, changed) = handle_thinking(&mut st, arg.as_deref());
+                if changed && let Err(e) = st.save(&ctx.state_path) {
+                    eprintln!("tg-bridge: failed to save state: {e}");
+                }
+                msg
+            }
+            Command::Trace(arg) => {
+                let mut st = ctx.state.lock().await;
+                let (msg, changed) = handle_trace(&mut st, arg.as_deref());
                 if changed && let Err(e) = st.save(&ctx.state_path) {
                     eprintln!("tg-bridge: failed to save state: {e}");
                 }
@@ -484,11 +508,13 @@ async fn flush_pending_if_idle(ctx: Arc<AppContext>) {
         let mut current_cancel_rx = cancel_rx;
 
         loop {
-            let (backend, session_id, workdir) = {
+            let (backend, session_id, thinking_level, show_thinking, workdir) = {
                 let st = ctx.state.lock().await;
                 (
                     st.backend,
                     st.active_session().map(str::to_string),
+                    st.thinking_level.clone(),
+                    st.show_thinking,
                     st.workdir.clone(),
                 )
             };
@@ -506,6 +532,7 @@ async fn flush_pending_if_idle(ctx: Arc<AppContext>) {
                 &ctx.runner,
                 backend,
                 session_id.as_deref(),
+                thinking_level.as_deref(),
                 &workdir,
                 &current_prompt,
                 current_cancel_rx,
@@ -514,7 +541,7 @@ async fn flush_pending_if_idle(ctx: Arc<AppContext>) {
 
             typing_handle.abort();
 
-            let reply = match result {
+            let (reply, thinking) = match result {
                 Ok(outcome) => {
                     if let Some(new_sid) = outcome.session_id {
                         let mut st = ctx.state.lock().await;
@@ -526,12 +553,21 @@ async fn flush_pending_if_idle(ctx: Arc<AppContext>) {
                             eprintln!("tg-bridge: failed to persist session id: {e}");
                         }
                     }
-                    outcome.response
+                    let trace = if show_thinking {
+                        outcome.thinking
+                    } else {
+                        None
+                    };
+                    (outcome.response, trace)
                 }
-                Err(e) => format!("Error ({backend}): {e}"),
+                Err(e) => (format!("Error ({backend}): {e}"), None),
             };
 
-            if let Err(e) = ctx.tg.send_markdown(ctx.allowed_id, &reply, false).await {
+            if let Err(e) = ctx
+                .tg
+                .send_reply_with_thinking(ctx.allowed_id, thinking.as_deref(), &reply, false)
+                .await
+            {
                 eprintln!("tg-bridge: failed to send reply: {e}");
             }
 
