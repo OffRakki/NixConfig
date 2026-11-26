@@ -2,6 +2,7 @@ mod backend;
 mod commands;
 mod format;
 mod media;
+mod pulse;
 mod sessions;
 mod state;
 mod telegram;
@@ -17,6 +18,10 @@ use media::{
     Attachment, MAX_UPLOAD_DOC_BYTES, MAX_UPLOAD_PHOTO_BYTES, build_media_prompt,
     download_attachment, extract_attachment, transcribe_audio, validate_upload_path,
 };
+use pulse::{
+    PulseState, Reminder, collect_signals, default_pulse_path, format_relative_eta, now_unix,
+    parse_reminder_args,
+};
 use sessions::{
     SessionInfo, get_recent_messages, list_favorite_sessions, list_recent_sessions, search_sessions,
 };
@@ -25,6 +30,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use telegram::{CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, TelegramClient};
 use tokio::sync::{Mutex, oneshot};
@@ -110,6 +116,11 @@ struct AppContext {
     allowed_id: i64,
     state_path: PathBuf,
     state: Mutex<BridgeState>,
+    pulse_path: PathBuf,
+    pulse: Mutex<PulseState>,
+    proactive_running: AtomicBool,
+    last_user_activity: AtomicU64,
+    pending_reply_context: Mutex<Option<String>>,
     active_task: Mutex<Option<ActiveTask>>,
     pending_inputs: Mutex<Vec<PendingInput>>,
     debounce_gen: Mutex<u64>,
@@ -155,11 +166,18 @@ async fn main() -> Result<()> {
         } => {
             let state_path = state_file.unwrap_or_else(default_state_path);
             let initial_state = BridgeState::load(&state_path)?;
+            let pulse_path = default_pulse_path(&state_path);
+            let initial_pulse = PulseState::load(&pulse_path)?;
             let ctx = Arc::new(AppContext {
                 tg,
                 allowed_id: chat_id,
                 state_path,
                 state: Mutex::new(initial_state),
+                pulse_path,
+                pulse: Mutex::new(initial_pulse),
+                proactive_running: AtomicBool::new(false),
+                last_user_activity: AtomicU64::new(now_unix()),
+                pending_reply_context: Mutex::new(None),
                 active_task: Mutex::new(None),
                 pending_inputs: Mutex::new(Vec::new()),
                 debounce_gen: Mutex::new(0),
@@ -181,6 +199,8 @@ async fn serve_loop(ctx: Arc<AppContext>) -> Result<()> {
         .tg
         .set_my_commands(&[
             ("resume", "Browse Agy/Pi/Favs sessions or search"),
+            ("remind", "Set or list reminders (e.g. /remind 30m note)"),
+            ("pulse", "Control proactive check-ins (on|off|status|now)"),
             ("fav", "Star or unstar the active session"),
             (
                 "thinking",
@@ -198,6 +218,10 @@ async fn serve_loop(ctx: Arc<AppContext>) -> Result<()> {
     {
         eprintln!("tg-bridge: setMyCommands warning: {e}");
     }
+
+    // Background proactive pulse & reminder loop (strictly isolated from active chat).
+    tokio::spawn(pulse_loop(Arc::clone(&ctx)));
+
     let mut backoff_secs = 2u64;
 
     loop {
@@ -242,6 +266,8 @@ async fn serve_loop(ctx: Arc<AppContext>) -> Result<()> {
                     if from.id != ctx.allowed_id || msg.chat.id != ctx.allowed_id {
                         continue;
                     }
+
+                    ctx.last_user_activity.store(now_unix(), Ordering::Relaxed);
 
                     if let Some(text) = msg.text.as_deref().map(str::trim).filter(|s| !s.is_empty())
                     {
@@ -306,6 +332,11 @@ async fn handle_message(ctx: Arc<AppContext>, text: String) {
             }
             Command::Resume(arg) => {
                 handle_resume(Arc::clone(&ctx), arg.as_deref()).await;
+                return;
+            }
+            Command::Remind(arg) => handle_remind(&ctx, arg.as_deref()).await,
+            Command::Pulse(arg) => {
+                handle_pulse(Arc::clone(&ctx), arg.as_deref()).await;
                 return;
             }
             Command::Fav => {
@@ -452,10 +483,16 @@ async fn handle_media_message(
 
 async fn enqueue_input(
     ctx: Arc<AppContext>,
-    prompt_chunk: String,
+    mut prompt_chunk: String,
     media_group_id: Option<String>,
     debounce_delay: Duration,
 ) {
+    // If Lucky tapped [Reply to this] on a proactive ping, prepend its context once.
+    if let Some(reply_ctx) = ctx.pending_reply_context.lock().await.take() {
+        prompt_chunk =
+            format!("[Continuing from Ciel's proactive ping:\n\"{reply_ctx}\"]\n\n{prompt_chunk}");
+    }
+
     let (is_busy, queued_len, same_album) = {
         let active = ctx.active_task.lock().await;
         let mut q = ctx.pending_inputs.lock().await;
@@ -936,6 +973,38 @@ async fn handle_callback_query(ctx: Arc<AppContext>, cq: CallbackQuery) {
     };
     let msg_id = cq.message.as_ref().map(|m| m.message_id);
 
+    // Reply-to-ping button: `reply:<ping_id>`
+    if let Some(ping_id) = data.strip_prefix("reply:") {
+        let ping_text = {
+            let p = ctx.pulse.lock().await;
+            p.recent_pings.get(ping_id).cloned()
+        };
+        match ping_text {
+            Some(text) => {
+                *ctx.pending_reply_context.lock().await = Some(text);
+                let _ = ctx
+                    .tg
+                    .answer_callback_query(&cq.id, Some("Context loaded"))
+                    .await;
+                let _ = ctx
+                    .tg
+                    .send_message(
+                        ctx.allowed_id,
+                        "Context loaded — send your reply below and Ciel will bring that ping into your active chat.",
+                        true,
+                    )
+                    .await;
+            }
+            None => {
+                let _ = ctx
+                    .tg
+                    .answer_callback_query(&cq.id, Some("Ping expired"))
+                    .await;
+            }
+        }
+        return;
+    }
+
     // Tab switch: `tab:<agy|pi|fav>`
     if let Some(code) = data.strip_prefix("tab:") {
         if let Some(tab) = ResumeTab::parse(code) {
@@ -1139,6 +1208,250 @@ async fn apply_session_selection(ctx: &AppContext, info: &SessionInfo) -> String
     }
 
     out
+}
+
+async fn handle_remind(ctx: &AppContext, arg: Option<&str>) -> String {
+    let now = now_unix();
+    let Some(raw) = arg.map(str::trim).filter(|s| !s.is_empty()) else {
+        return format_reminders_list(ctx, now).await;
+    };
+
+    match raw.to_ascii_lowercase().as_str() {
+        "list" | "ls" => return format_reminders_list(ctx, now).await,
+        "clear" => {
+            let mut p = ctx.pulse.lock().await;
+            let count = p.reminders.len();
+            p.reminders.clear();
+            let _ = p.save(&ctx.pulse_path);
+            return format!("Cleared {count} reminder(s).");
+        }
+        _ => {}
+    }
+
+    match parse_reminder_args(raw, now) {
+        Ok((due_unix, note)) => {
+            let eta = format_relative_eta(due_unix, now);
+            let mut p = ctx.pulse.lock().await;
+            p.reminders.push(Reminder {
+                id: uuid::Uuid::new_v4().to_string()[..8].to_string(),
+                due_unix,
+                note: note.clone(),
+            });
+            p.reminders.sort_by_key(|r| r.due_unix);
+            if let Err(e) = p.save(&ctx.pulse_path) {
+                eprintln!("tg-bridge: failed to save pulse state: {e}");
+            }
+            format!("Reminder set for {eta} from now: {note}")
+        }
+        Err(e) => format!("{e}"),
+    }
+}
+
+async fn format_reminders_list(ctx: &AppContext, now: u64) -> String {
+    let p = ctx.pulse.lock().await;
+    if p.reminders.is_empty() {
+        return "No active reminders. Usage: /remind <30m|2h|18:30> <note>".into();
+    }
+    let mut lines = vec!["Active reminders:".to_string()];
+    for (i, r) in p.reminders.iter().enumerate() {
+        lines.push(format!(
+            "{}. in {} — {}",
+            i + 1,
+            format_relative_eta(r.due_unix, now),
+            r.note
+        ));
+    }
+    lines.join("\n")
+}
+
+async fn handle_pulse(ctx: Arc<AppContext>, arg: Option<&str>) {
+    let sub = arg
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "status".into());
+
+    match sub.as_str() {
+        "on" | "enable" => {
+            let mut p = ctx.pulse.lock().await;
+            p.enabled = true;
+            let _ = p.save(&ctx.pulse_path);
+            let _ = ctx
+                .tg
+                .send_message(ctx.allowed_id, "Proactive pulse enabled.", false)
+                .await;
+        }
+        "off" | "disable" => {
+            let mut p = ctx.pulse.lock().await;
+            p.enabled = false;
+            let _ = p.save(&ctx.pulse_path);
+            let _ = ctx
+                .tg
+                .send_message(
+                    ctx.allowed_id,
+                    "Proactive pulse disabled (explicit /remind timers still fire).",
+                    false,
+                )
+                .await;
+        }
+        "now" => {
+            let _ = ctx
+                .tg
+                .send_message(ctx.allowed_id, "Running a proactive pulse check...", true)
+                .await;
+            tokio::spawn(run_pulse_check(ctx, true));
+        }
+        _ => {
+            let now = now_unix();
+            let p = ctx.pulse.lock().await;
+            let state_str = if p.enabled { "on" } else { "off" };
+            let running = if ctx.proactive_running.load(Ordering::Relaxed) {
+                "running"
+            } else {
+                "idle"
+            };
+            let brief = p.last_brief_date.as_deref().unwrap_or("(never)");
+            let msg = format!(
+                "Pulse: {state_str} ({running})\nInterval: {}m\nLast brief: {brief}\nReminders: {}\nCommands: /pulse on|off|status|now, /remind <when> <note>",
+                p.interval_mins,
+                p.reminders.len()
+            );
+            drop(p);
+            let _ = now;
+            let _ = ctx.tg.send_message(ctx.allowed_id, &msg, false).await;
+        }
+    }
+}
+
+async fn pulse_loop(ctx: Arc<AppContext>) {
+    let mut last_full_check = Instant::now() - Duration::from_secs(60 * 60);
+    // Short startup grace period so daemon stabilizes first.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+
+    loop {
+        // 1. Fire any due explicit /remind timers (checked every 30s).
+        let due_reminders = {
+            let mut p = ctx.pulse.lock().await;
+            let due = p.pop_due_reminders(now_unix());
+            if !due.is_empty() {
+                let _ = p.save(&ctx.pulse_path);
+            }
+            due
+        };
+
+        for r in due_reminders {
+            let text = format!("⏰ **Reminder:** {}", r.note);
+            send_proactive_ping(&ctx, &text).await;
+        }
+
+        // 2. Periodic Stage-1 pulse check (default every 30 min).
+        let (enabled, interval_secs) = {
+            let p = ctx.pulse.lock().await;
+            (p.enabled, p.interval_mins.max(5) * 60)
+        };
+        if enabled && last_full_check.elapsed() >= Duration::from_secs(interval_secs) {
+            last_full_check = Instant::now();
+            let ctx_clone = Arc::clone(&ctx);
+            tokio::spawn(run_pulse_check(ctx_clone, false));
+        }
+
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+}
+
+async fn run_pulse_check(ctx: Arc<AppContext>, forced: bool) {
+    // Yield completely if Lucky is actively chatting or just sent a message (< 2 min).
+    if !forced {
+        let busy =
+            ctx.active_task.lock().await.is_some() || !ctx.pending_inputs.lock().await.is_empty();
+        let recent_user =
+            now_unix().saturating_sub(ctx.last_user_activity.load(Ordering::Relaxed)) < 120;
+        if busy || recent_user {
+            return;
+        }
+    }
+
+    // At most 1 proactive check running at a time (completely separate from active_task).
+    if ctx
+        .proactive_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    let signals = {
+        let mut p = ctx.pulse.lock().await;
+        let last_user = ctx.last_user_activity.load(Ordering::Relaxed);
+        let sig = collect_signals(&mut p, now_unix(), last_user, forced);
+        let _ = p.save(&ctx.pulse_path);
+        sig
+    };
+
+    if !signals.has_anything() {
+        ctx.proactive_running.store(false, Ordering::SeqCst);
+        return;
+    }
+
+    let prompt = signals.build_prompt(forced);
+    let workdir = { ctx.state.lock().await.workdir.clone() };
+    let (_cancel_tx, cancel_rx) = oneshot::channel();
+
+    // Always run proactive synthesis on Agy in an isolated ephemeral session (session_id: None)
+    // so it NEVER touches Lucky's active chat session.
+    let res = run_prompt(
+        &ctx.runner,
+        Backend::Agy,
+        None,
+        Some("low"),
+        &workdir,
+        &prompt,
+        cancel_rx,
+    )
+    .await;
+
+    ctx.proactive_running.store(false, Ordering::SeqCst);
+
+    match res {
+        Ok(outcome) => {
+            let reply = outcome.response.trim();
+            if reply.is_empty() || reply.eq_ignore_ascii_case("NOOP") {
+                return;
+            }
+            send_proactive_ping(&ctx, reply).await;
+        }
+        Err(e) => {
+            eprintln!("tg-bridge: proactive pulse error: {e}");
+            if forced {
+                let _ = ctx
+                    .tg
+                    .send_message(ctx.allowed_id, &format!("Pulse check failed: {e}"), false)
+                    .await;
+            }
+        }
+    }
+}
+
+async fn send_proactive_ping(ctx: &AppContext, text: &str) {
+    let ping_id = {
+        let mut p = ctx.pulse.lock().await;
+        let id = p.record_ping(text);
+        let _ = p.save(&ctx.pulse_path);
+        id
+    };
+
+    let keyboard = InlineKeyboardMarkup {
+        inline_keyboard: vec![vec![InlineKeyboardButton {
+            text: "💬 Reply to this".into(),
+            callback_data: format!("reply:{ping_id}"),
+        }]],
+    };
+
+    if let Err(e) = ctx
+        .tg
+        .send_markdown_with_keyboard(ctx.allowed_id, text, &keyboard)
+        .await
+    {
+        eprintln!("tg-bridge: failed to send proactive ping: {e}");
+    }
 }
 
 fn load_token(auth: &AuthArgs) -> Result<String> {

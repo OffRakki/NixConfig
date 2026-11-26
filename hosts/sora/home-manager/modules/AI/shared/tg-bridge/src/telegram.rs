@@ -392,6 +392,16 @@ impl TelegramClient {
             .await
     }
 
+    pub async fn send_markdown_with_keyboard(
+        &self,
+        chat_id: i64,
+        text: &str,
+        keyboard: &InlineKeyboardMarkup,
+    ) -> Result<()> {
+        self.send_message_inner(chat_id, text, false, Some(keyboard), true)
+            .await
+    }
+
     async fn send_message_inner(
         &self,
         chat_id: i64,
