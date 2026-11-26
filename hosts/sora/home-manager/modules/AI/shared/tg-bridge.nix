@@ -34,6 +34,18 @@
       --chat-id-file ${lib.escapeShellArg cfg.chatIdFile} \
       send "$@"
   '';
+
+  blockedBins = pkgs.runCommand "tg-bridge-blocked-bins" {} ''
+    mkdir -p "$out/bin"
+    for cmd in sudo su doas pkexec rm rmdir shred unlink dd wipefs mkfs fdisk parted sops reboot poweroff shutdown; do
+      cat > "$out/bin/$cmd" <<EOF
+    #!/bin/sh
+    echo "Blocked: '$cmd' is disabled under tg-bridge." >&2
+    exit 126
+    EOF
+      chmod +x "$out/bin/$cmd"
+    done
+  '';
 in {
   options.services.tg-bridge = {
     enable = lib.mkEnableOption "the long-polling Telegram bridge for agy and pi";
@@ -72,7 +84,7 @@ in {
       Service = {
         ExecStart = "${lib.getExe tgBridge} --token-file ${cfg.tokenFile} --chat-id-file ${cfg.chatIdFile} serve";
         Environment = [
-          "PATH=${pkgs.sqlite}/bin:${config.home.profileDirectory}/bin:/run/current-system/sw/bin"
+          "PATH=${blockedBins}/bin:${pkgs.sqlite}/bin:${config.home.profileDirectory}/bin:/run/current-system/sw/bin"
           "TG_BRIDGE=1"
         ];
         NoNewPrivileges = true;
