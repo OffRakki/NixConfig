@@ -119,13 +119,13 @@ pub fn filter_sessions_by_query(sessions: &mut Vec<SessionInfo>, query: Option<&
 struct AgySummaryRow {
     conversation_id: String,
     #[serde(default)]
-    title: String,
+    title: Option<String>,
     #[serde(default)]
-    preview: String,
+    preview: Option<String>,
     #[serde(default)]
-    workspace_uris: String,
+    workspace_uris: Option<String>,
     #[serde(default)]
-    sort_ts: u64,
+    sort_ts: Option<i64>,
 }
 
 fn list_agy_sessions_from_db(db_path: &Path, limit: usize) -> Vec<SessionInfo> {
@@ -152,25 +152,35 @@ fn list_agy_sessions_from_db(db_path: &Path, limit: usize) -> Vec<SessionInfo> {
     if !output.status.success() {
         return Vec::new();
     }
-    let Ok(rows) = serde_json::from_slice::<Vec<AgySummaryRow>>(&output.stdout) else {
+    parse_agy_summary_rows(&output.stdout)
+}
+
+fn parse_agy_summary_rows(json_bytes: &[u8]) -> Vec<SessionInfo> {
+    let Ok(rows) = serde_json::from_slice::<Vec<AgySummaryRow>>(json_bytes) else {
         return Vec::new();
     };
 
     rows.into_iter()
         .filter(|r| !r.conversation_id.trim().is_empty())
         .map(|r| {
-            let label = if !r.title.trim().is_empty() {
-                compact_preview(&r.title, 60)
+            let title = r.title.as_deref().unwrap_or("").trim();
+            let preview = r.preview.as_deref().unwrap_or("");
+            let label = if !title.is_empty() {
+                compact_preview(title, 60)
             } else {
-                compact_preview(&r.preview, 60)
+                compact_preview(preview, 60)
             };
-            let workdir = parse_first_workspace_uri(&r.workspace_uris);
+            let workdir = r
+                .workspace_uris
+                .as_deref()
+                .and_then(parse_first_workspace_uri);
+            let sort_ts = r.sort_ts.unwrap_or(0).max(0) as u64;
             SessionInfo {
                 id: r.conversation_id,
                 backend: Backend::Agy,
                 workdir,
                 preview: label,
-                sort_ts: r.sort_ts,
+                sort_ts,
             }
         })
         .collect()
@@ -682,5 +692,18 @@ mod tests {
         assert!(!recent[3].is_user && recent[3].text == "a3");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_agy_summary_rows_handles_negative_zero_time_and_nulls() {
+        let json = br#"[
+            {"conversation_id":"c1","title":"FINANCES","preview":"FINANCES","workspace_uris":"[\"file:///home/rakki/Projects/NixConfig\"]","sort_ts":1795629861},
+            {"conversation_id":"c2","title":null,"preview":null,"workspace_uris":null,"sort_ts":-62135596800}
+        ]"#;
+        let rows = parse_agy_summary_rows(json);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].preview, "FINANCES");
+        assert_eq!(rows[0].sort_ts, 1795629861);
+        assert_eq!(rows[1].sort_ts, 0);
     }
 }
