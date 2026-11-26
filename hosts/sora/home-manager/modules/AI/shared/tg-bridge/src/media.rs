@@ -168,11 +168,12 @@ pub async fn download_attachment(
         .unwrap_or("attachment.bin");
     let safe_name = sanitize_filename(base_name);
 
-    let ts = SystemTime::now()
+    let ts_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_millis())
         .unwrap_or(0);
-    let dest = media_dir.join(format!("{ts}_{safe_name}"));
+    let uniq = &uuid::Uuid::new_v4().to_string()[..8];
+    let dest = media_dir.join(format!("{ts_ms}_{uniq}_{safe_name}"));
 
     tg.download_file(&remote_path, &dest).await?;
     prune_old_media(&media_dir, MAX_STORED_MEDIA_FILES);
