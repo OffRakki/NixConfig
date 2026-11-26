@@ -20,7 +20,7 @@ use media::{
 };
 use pulse::{
     PulseState, Reminder, collect_signals, default_pulse_path, format_relative_eta, now_unix,
-    parse_reminder_args,
+    parse_relative_duration, parse_reminder_args,
 };
 use sessions::{
     SessionInfo, get_recent_messages, list_favorite_sessions, list_recent_sessions, search_sessions,
@@ -30,7 +30,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use telegram::{CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, TelegramClient};
 use tokio::sync::{Mutex, oneshot};
@@ -119,6 +119,7 @@ struct AppContext {
     pulse_path: PathBuf,
     pulse: Mutex<PulseState>,
     proactive_running: AtomicBool,
+    bg_running: AtomicUsize,
     last_user_activity: AtomicU64,
     pending_reply_context: Mutex<Option<String>>,
     active_task: Mutex<Option<ActiveTask>>,
@@ -176,6 +177,7 @@ async fn main() -> Result<()> {
                 pulse_path,
                 pulse: Mutex::new(initial_pulse),
                 proactive_running: AtomicBool::new(false),
+                bg_running: AtomicUsize::new(0),
                 last_user_activity: AtomicU64::new(now_unix()),
                 pending_reply_context: Mutex::new(None),
                 active_task: Mutex::new(None),
@@ -199,8 +201,15 @@ async fn serve_loop(ctx: Arc<AppContext>) -> Result<()> {
         .tg
         .set_my_commands(&[
             ("resume", "Browse Agy/Pi/Favs sessions or search"),
-            ("remind", "Set or list reminders (e.g. /remind 30m note)"),
-            ("pulse", "Control proactive check-ins (on|off|status|now)"),
+            ("remind", "Set or list reminders (30m, 18:30, daily, every)"),
+            (
+                "pulse",
+                "Tune proactive check-ins (on|off|status|now|every|toggle)",
+            ),
+            (
+                "bg",
+                "Run a read-only background task without blocking chat",
+            ),
             ("fav", "Star or unstar the active session"),
             (
                 "thinking",
@@ -337,6 +346,10 @@ async fn handle_message(ctx: Arc<AppContext>, text: String) {
             Command::Remind(arg) => handle_remind(&ctx, arg.as_deref()).await,
             Command::Pulse(arg) => {
                 handle_pulse(Arc::clone(&ctx), arg.as_deref()).await;
+                return;
+            }
+            Command::Bg(arg) => {
+                handle_bg(Arc::clone(&ctx), arg.as_deref()).await;
                 return;
             }
             Command::Fav => {
@@ -1023,6 +1036,57 @@ async fn handle_callback_query(ctx: Arc<AppContext>, cq: CallbackQuery) {
         return;
     }
 
+    // Snooze reminder button: `snooze:<30m|2h>:<ping_id>`
+    if let Some(rest) = data.strip_prefix("snooze:") {
+        let mut parts = rest.splitn(2, ':');
+        if let (Some(dur_str), Some(ping_id)) = (parts.next(), parts.next())
+            && let Some(secs) = parse_relative_duration(dur_str)
+        {
+            let maybe_note = {
+                let p = ctx.pulse.lock().await;
+                p.recent_pings.get(ping_id).cloned()
+            };
+            match maybe_note {
+                Some(raw_text) => {
+                    let note = raw_text
+                        .strip_prefix("⏰ **Reminder:** ")
+                        .unwrap_or(&raw_text)
+                        .to_string();
+                    let due = now_unix() + secs;
+                    let mut p = ctx.pulse.lock().await;
+                    p.reminders.push(Reminder {
+                        id: uuid::Uuid::new_v4().to_string()[..8].to_string(),
+                        due_unix: due,
+                        note: note.clone(),
+                        repeat: None,
+                    });
+                    p.reminders.sort_by_key(|r| r.due_unix);
+                    let _ = p.save(&ctx.pulse_path);
+                    drop(p);
+                    let _ = ctx
+                        .tg
+                        .answer_callback_query(&cq.id, Some(&format!("Snoozed {dur_str}")))
+                        .await;
+                    let _ = ctx
+                        .tg
+                        .send_message(
+                            ctx.allowed_id,
+                            &format!("Snoozed for {dur_str}: {note}"),
+                            true,
+                        )
+                        .await;
+                }
+                None => {
+                    let _ = ctx
+                        .tg
+                        .answer_callback_query(&cq.id, Some("Reminder expired"))
+                        .await;
+                }
+            }
+        }
+        return;
+    }
+
     // Tab switch: `tab:<agy|pi|fav>`
     if let Some(code) = data.strip_prefix("tab:") {
         if let Some(tab) = ResumeTab::parse(code) {
@@ -1247,19 +1311,24 @@ async fn handle_remind(ctx: &AppContext, arg: Option<&str>) -> String {
     }
 
     match parse_reminder_args(raw, now) {
-        Ok((due_unix, note)) => {
+        Ok((due_unix, note, repeat)) => {
             let eta = format_relative_eta(due_unix, now);
+            let repeat_suffix = repeat
+                .as_ref()
+                .map(|r| format!(" ({})", r.label()))
+                .unwrap_or_default();
             let mut p = ctx.pulse.lock().await;
             p.reminders.push(Reminder {
                 id: uuid::Uuid::new_v4().to_string()[..8].to_string(),
                 due_unix,
                 note: note.clone(),
+                repeat,
             });
             p.reminders.sort_by_key(|r| r.due_unix);
             if let Err(e) = p.save(&ctx.pulse_path) {
                 eprintln!("tg-bridge: failed to save pulse state: {e}");
             }
-            format!("Reminder set for {eta} from now: {note}")
+            format!("Reminder set for {eta} from now{repeat_suffix}: {note}")
         }
         Err(e) => format!("{e}"),
     }
@@ -1268,14 +1337,21 @@ async fn handle_remind(ctx: &AppContext, arg: Option<&str>) -> String {
 async fn format_reminders_list(ctx: &AppContext, now: u64) -> String {
     let p = ctx.pulse.lock().await;
     if p.reminders.is_empty() {
-        return "No active reminders. Usage: /remind <30m|2h|18:30> <note>".into();
+        return "No active reminders. Usage: /remind <30m|2h|18:30|daily HH:MM|every ...> <note>"
+            .into();
     }
     let mut lines = vec!["Active reminders:".to_string()];
     for (i, r) in p.reminders.iter().enumerate() {
+        let rep = r
+            .repeat
+            .as_ref()
+            .map(|s| format!(" [{}]", s.label()))
+            .unwrap_or_default();
         lines.push(format!(
-            "{}. in {} — {}",
+            "{}. in {}{} — {}",
             i + 1,
             format_relative_eta(r.due_unix, now),
+            rep,
             r.note
         ));
     }
@@ -1283,11 +1359,45 @@ async fn format_reminders_list(ctx: &AppContext, now: u64) -> String {
 }
 
 async fn handle_pulse(ctx: Arc<AppContext>, arg: Option<&str>) {
-    let sub = arg
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_else(|| "status".into());
+    let raw = arg.map(str::trim).unwrap_or("");
+    let lower = raw.to_ascii_lowercase();
 
-    match sub.as_str() {
+    if let Some(rest) = lower.strip_prefix("every ") {
+        let spec = rest.trim();
+        let msg = match parse_relative_duration(spec) {
+            Some(secs) => {
+                let mins = (secs / 60).clamp(5, 24 * 60);
+                let mut p = ctx.pulse.lock().await;
+                p.interval_mins = mins;
+                let _ = p.save(&ctx.pulse_path);
+                format!("Pulse check interval set to {mins}m.")
+            }
+            None => {
+                format!("Invalid interval '{spec}'. Examples: /pulse every 15m, /pulse every 1h")
+            }
+        };
+        let _ = ctx.tg.send_message(ctx.allowed_id, &msg, false).await;
+        return;
+    }
+
+    if let Some(rest) = lower.strip_prefix("toggle ") {
+        let mut p = ctx.pulse.lock().await;
+        let msg = match p.watches.toggle(rest.trim()) {
+            Ok((name, enabled)) => {
+                let _ = p.save(&ctx.pulse_path);
+                format!(
+                    "Watcher '{name}' is now {}.",
+                    if enabled { "on" } else { "off" }
+                )
+            }
+            Err(e) => format!("{e}"),
+        };
+        drop(p);
+        let _ = ctx.tg.send_message(ctx.allowed_id, &msg, false).await;
+        return;
+    }
+
+    match lower.as_str() {
         "on" | "enable" => {
             let mut p = ctx.pulse.lock().await;
             p.enabled = true;
@@ -1318,7 +1428,6 @@ async fn handle_pulse(ctx: Arc<AppContext>, arg: Option<&str>) {
             tokio::spawn(run_pulse_check(ctx, true));
         }
         _ => {
-            let now = now_unix();
             let p = ctx.pulse.lock().await;
             let state_str = if p.enabled { "on" } else { "off" };
             let running = if ctx.proactive_running.load(Ordering::Relaxed) {
@@ -1326,17 +1435,100 @@ async fn handle_pulse(ctx: Arc<AppContext>, arg: Option<&str>) {
             } else {
                 "idle"
             };
+            let bg_active = ctx.bg_running.load(Ordering::Relaxed);
             let brief = p.last_brief_date.as_deref().unwrap_or("(never)");
             let msg = format!(
-                "Pulse: {state_str} ({running})\nInterval: {}m\nLast brief: {brief}\nReminders: {}\nCommands: /pulse on|off|status|now, /remind <when> <note>",
+                "Pulse: {state_str} ({running})\nInterval: {}m\nLast brief: {brief}\nReminders: {}\nBackground jobs: {bg_active}/2\nWatchers: {}\nCommands: /pulse on|off|status|now|every <dur>|toggle <watcher>",
                 p.interval_mins,
-                p.reminders.len()
+                p.reminders.len(),
+                p.watches.summary()
             );
             drop(p);
-            let _ = now;
             let _ = ctx.tg.send_message(ctx.allowed_id, &msg, false).await;
         }
     }
+}
+
+async fn handle_bg(ctx: Arc<AppContext>, arg: Option<&str>) {
+    let Some(task) = arg.map(str::trim).filter(|s| !s.is_empty()) else {
+        let _ = ctx
+            .tg
+            .send_message(
+                ctx.allowed_id,
+                "Usage: /bg <read-only research or audit task>",
+                false,
+            )
+            .await;
+        return;
+    };
+
+    let current = ctx.bg_running.fetch_add(1, Ordering::SeqCst);
+    if current >= 2 {
+        ctx.bg_running.fetch_sub(1, Ordering::SeqCst);
+        let _ = ctx
+            .tg
+            .send_message(
+                ctx.allowed_id,
+                "Already running 2 background jobs — wait for one to finish first.",
+                false,
+            )
+            .await;
+        return;
+    }
+
+    let _ = ctx
+        .tg
+        .send_message(
+            ctx.allowed_id,
+            "🔬 Background task started — keep chatting normally, Ciel will ping you when it's done.",
+            true,
+        )
+        .await;
+
+    let task_owned = task.to_string();
+    let (workdir, thinking_level) = {
+        let st = ctx.state.lock().await;
+        (st.workdir.clone(), st.thinking_level.clone())
+    };
+
+    tokio::spawn(async move {
+        let prompt = format!(
+            "You are running an isolated READ-ONLY background task requested via /bg on Telegram.\n\
+             Do NOT edit files, run mutating commands, touch secrets, or trigger sudo/pushes.\n\
+             Be thorough but concise in Ciel's third-person voice.\n\n\
+             Task:\n{task_owned}"
+        );
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let res = run_prompt(
+            &ctx.runner,
+            Backend::Agy,
+            None,
+            thinking_level.as_deref(),
+            &workdir,
+            &prompt,
+            cancel_rx,
+        )
+        .await;
+
+        ctx.bg_running.fetch_sub(1, Ordering::SeqCst);
+
+        match res {
+            Ok(outcome) => {
+                let text = format!("🔬 **Background result:**\n\n{}", outcome.response.trim());
+                send_proactive_ping(&ctx, &text, false).await;
+            }
+            Err(e) => {
+                let _ = ctx
+                    .tg
+                    .send_message(
+                        ctx.allowed_id,
+                        &format!("Background task error: {e}"),
+                        false,
+                    )
+                    .await;
+            }
+        }
+    });
 }
 
 async fn pulse_loop(ctx: Arc<AppContext>) {
@@ -1357,7 +1549,7 @@ async fn pulse_loop(ctx: Arc<AppContext>) {
 
         for r in due_reminders {
             let text = format!("⏰ **Reminder:** {}", r.note);
-            send_proactive_ping(&ctx, &text).await;
+            send_proactive_ping(&ctx, &text, true).await;
         }
 
         // 2. Periodic Stage-1 pulse check (default every 30 min).
@@ -1434,7 +1626,7 @@ async fn run_pulse_check(ctx: Arc<AppContext>, forced: bool) {
             if reply.is_empty() || reply.eq_ignore_ascii_case("NOOP") {
                 return;
             }
-            send_proactive_ping(&ctx, reply).await;
+            send_proactive_ping(&ctx, reply, false).await;
         }
         Err(e) => {
             eprintln!("tg-bridge: proactive pulse error: {e}");
@@ -1448,7 +1640,7 @@ async fn run_pulse_check(ctx: Arc<AppContext>, forced: bool) {
     }
 }
 
-async fn send_proactive_ping(ctx: &AppContext, text: &str) {
+async fn send_proactive_ping(ctx: &AppContext, text: &str, with_snooze: bool) {
     let ping_id = {
         let mut p = ctx.pulse.lock().await;
         let id = p.record_ping(text);
@@ -1456,17 +1648,31 @@ async fn send_proactive_ping(ctx: &AppContext, text: &str) {
         id
     };
 
+    let mut rows = vec![vec![
+        InlineKeyboardButton {
+            text: "💬 Reply here".into(),
+            callback_data: format!("reply:{ping_id}"),
+        },
+        InlineKeyboardButton {
+            text: "🆕 New chat".into(),
+            callback_data: format!("replynew:{ping_id}"),
+        },
+    ]];
+    if with_snooze {
+        rows.push(vec![
+            InlineKeyboardButton {
+                text: "⏰ Snooze 30m".into(),
+                callback_data: format!("snooze:30m:{ping_id}"),
+            },
+            InlineKeyboardButton {
+                text: "⏰ Snooze 2h".into(),
+                callback_data: format!("snooze:2h:{ping_id}"),
+            },
+        ]);
+    }
+
     let keyboard = InlineKeyboardMarkup {
-        inline_keyboard: vec![vec![
-            InlineKeyboardButton {
-                text: "💬 Reply here".into(),
-                callback_data: format!("reply:{ping_id}"),
-            },
-            InlineKeyboardButton {
-                text: "🆕 New chat".into(),
-                callback_data: format!("replynew:{ping_id}"),
-            },
-        ]],
+        inline_keyboard: rows,
     };
 
     if let Err(e) = ctx

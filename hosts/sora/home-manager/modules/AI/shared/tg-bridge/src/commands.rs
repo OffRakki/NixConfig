@@ -12,6 +12,7 @@ pub enum Command {
     Resume(Option<String>),
     Remind(Option<String>),
     Pulse(Option<String>),
+    Bg(Option<String>),
     Fav,
     New,
     Cd(Option<String>),
@@ -45,6 +46,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
         "/resume" | "/sessions" | "/switch" => Command::Resume(arg),
         "/remind" | "/reminder" => Command::Remind(arg),
         "/pulse" => Command::Pulse(arg),
+        "/bg" | "/background" => Command::Bg(arg),
         "/fav" | "/favorite" | "/star" => Command::Fav,
         "/new" => Command::New,
         "/cd" => Command::Cd(arg),
@@ -57,8 +59,9 @@ pub fn help_text() -> &'static str {
     "Commands:\n\
      /status - show backend, session, workdir, thinking, and state\n\
      /resume [query|#|id] - browse Agy/Pi/Favs tabs, search, or resume a session\n\
-     /remind <30m|18:30|list|clear> [note] - set or manage reminders\n\
-     /pulse [on|off|status|now] - control proactive background check-ins\n\
+     /remind <30m|18:30|daily HH:MM|every ...|list|clear> [note] - set or manage reminders\n\
+     /pulse [on|off|status|now|every <dur>|toggle <watcher>] - tune proactive check-ins\n\
+     /bg <task> - run a read-only background research task without blocking chat\n\
      /fav - star or unstar the current active session\n\
      /thinking [default|off|minimal|low|medium|high|xhigh|max] - set reasoning effort\n\
      /trace [on|off] - toggle collapsible thinking trace above replies\n\
