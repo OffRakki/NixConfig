@@ -1,4 +1,4 @@
-use crate::sessions::find_pi_session_file;
+use crate::sessions::{find_pi_session_file, is_valid_session_id};
 use crate::state::Backend;
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
@@ -40,6 +40,12 @@ pub async fn run_prompt(
     prompt: &str,
     mut cancel_rx: oneshot::Receiver<()>,
 ) -> Result<RunOutcome> {
+    if let Some(id) = session_id
+        && !is_valid_session_id(id)
+    {
+        return Err(anyhow!("invalid session id"));
+    }
+
     let pre_lines = match (backend, session_id) {
         (Backend::Agy, Some(id)) => agy_transcript_path(id)
             .map(|p| count_file_lines(&p))
@@ -165,6 +171,9 @@ pub async fn run_prompt(
 }
 
 fn agy_transcript_path(session_id: &str) -> Option<PathBuf> {
+    if !is_valid_session_id(session_id) {
+        return None;
+    }
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
     Some(
         home.join(".gemini/antigravity-cli/brain")
@@ -174,6 +183,9 @@ fn agy_transcript_path(session_id: &str) -> Option<PathBuf> {
 }
 
 fn pi_session_path(session_id: &str) -> Option<PathBuf> {
+    if !is_valid_session_id(session_id) {
+        return None;
+    }
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
     find_pi_session_file(&home.join(".pi/agent/sessions"), session_id)
 }

@@ -24,7 +24,8 @@ use pulse::{
     parse_relative_duration, parse_reminder_args,
 };
 use sessions::{
-    SessionInfo, get_recent_messages, list_favorite_sessions, list_recent_sessions, search_sessions,
+    SessionInfo, get_recent_messages, is_valid_session_id, list_favorite_sessions,
+    list_recent_sessions, search_sessions,
 };
 use state::{Backend, BridgeState};
 use std::fs;
@@ -1216,6 +1217,13 @@ async fn handle_callback_query(ctx: Arc<AppContext>, cq: CallbackQuery) {
         }
         format!("Started fresh {backend} session.")
     } else {
+        if !is_valid_session_id(target) {
+            let _ = ctx
+                .tg
+                .answer_callback_query(&cq.id, Some("Invalid session ID"))
+                .await;
+            return;
+        }
         let found = list_recent_sessions(backend, 200)
             .into_iter()
             .find(|s| s.id == target)

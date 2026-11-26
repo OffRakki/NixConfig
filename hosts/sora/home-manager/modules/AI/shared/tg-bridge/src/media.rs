@@ -357,21 +357,29 @@ pub const MAX_UPLOAD_PHOTO_BYTES: u64 = 10 * 1024 * 1024;
 pub const MAX_UPLOAD_DOC_BYTES: u64 = 50 * 1024 * 1024;
 
 /// Validates an outbound upload path before reading any bytes.
-/// Canonicalizes symlinks first so symlinked secret files cannot bypass checks.
+/// Checks both the raw path (before symlink resolution) and the canonicalized
+/// path (after symlink resolution) so neither `/run/secrets/*` symlinks nor
+/// user symlinks pointing into secret directories can bypass the denylist.
 pub fn validate_upload_path(raw: &Path, max_bytes: u64) -> Result<PathBuf> {
+    if is_blocked_secret_path(raw) {
+        return Err(anyhow!(
+            "blocked: refusing to upload sensitive/secret file {}",
+            raw.display()
+        ));
+    }
     let canonical = fs::canonicalize(raw)
         .with_context(|| format!("file not found or inaccessible: {}", raw.display()))?;
+    if is_blocked_secret_path(&canonical) {
+        return Err(anyhow!(
+            "blocked: refusing to upload sensitive/secret file {}",
+            canonical.display()
+        ));
+    }
     let meta = fs::metadata(&canonical)
         .with_context(|| format!("failed to stat {}", canonical.display()))?;
     if !meta.is_file() {
         return Err(anyhow!(
             "refusing to upload non-regular file: {}",
-            canonical.display()
-        ));
-    }
-    if is_blocked_secret_path(&canonical) {
-        return Err(anyhow!(
-            "blocked: refusing to upload sensitive/secret file {}",
             canonical.display()
         ));
     }
@@ -392,9 +400,13 @@ pub fn validate_upload_path(raw: &Path, max_bytes: u64) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-pub fn is_blocked_secret_path(canonical: &Path) -> bool {
+pub fn is_blocked_secret_path(path: &Path) -> bool {
     let blocked_abs = [
         "/run/secrets",
+        "/run/secrets.d",
+        "/run/secrets-rendered",
+        "/run/keys",
+        "/run/ghostfolio-redis",
         "/etc/shadow",
         "/etc/gshadow",
         "/etc/ssh",
@@ -402,7 +414,7 @@ pub fn is_blocked_secret_path(canonical: &Path) -> bool {
         "/proc",
     ];
     for prefix in blocked_abs {
-        if canonical.starts_with(prefix) {
+        if path.starts_with(prefix) {
             return true;
         }
     }
@@ -413,19 +425,21 @@ pub fn is_blocked_secret_path(canonical: &Path) -> bool {
             ".gnupg",
             ".config/gh",
             ".config/sops",
+            ".config/rclone",
+            ".config/opencode",
             ".local/share/keyrings",
             "sync/sops",
-            ".gemini/antigravity-cli/antigravity-oauth-token",
-            ".pi/agent/auth.json",
+            ".gemini",
+            ".pi",
         ];
         for rel in blocked_rel {
-            if canonical.starts_with(home.join(rel)) {
+            if path.starts_with(home.join(rel)) {
                 return true;
             }
         }
     }
 
-    let Some(name) = canonical.file_name().and_then(|n| n.to_str()) else {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return true;
     };
     let lower = name.to_ascii_lowercase();
@@ -592,6 +606,18 @@ mod tests {
             "/run/secrets/telegramBotToken"
         )));
         assert!(is_blocked_secret_path(Path::new(
+            "/run/secrets.d/12/telegramBotToken"
+        )));
+        assert!(is_blocked_secret_path(Path::new(
+            "/run/secrets/rendered/rclone.conf"
+        )));
+        assert!(is_blocked_secret_path(Path::new(
+            "/run/secrets.d/12/rendered/rclone.conf"
+        )));
+        assert!(is_blocked_secret_path(Path::new(
+            "/run/ghostfolio-redis/pass"
+        )));
+        assert!(is_blocked_secret_path(Path::new(
             "/home/rakki/Projects/NixConfig/hosts/sora/home-manager/modules/AI/shared/private.yaml"
         )));
         assert!(is_blocked_secret_path(Path::new(
@@ -601,7 +627,37 @@ mod tests {
         assert!(is_blocked_secret_path(Path::new("/tmp/server.key")));
         assert!(is_blocked_secret_path(Path::new("/tmp/id_ed25519")));
 
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            assert!(is_blocked_secret_path(
+                &home.join(".gemini/oauth_creds.json")
+            ));
+            assert!(is_blocked_secret_path(&home.join(".pi/agent/auth.json")));
+            assert!(is_blocked_secret_path(
+                &home.join(".config/rclone/rclone.conf")
+            ));
+        }
+
         assert!(!is_blocked_secret_path(Path::new("/tmp/screenshot.png")));
         assert!(!is_blocked_secret_path(Path::new("/home/rakki/report.pdf")));
+    }
+
+    #[test]
+    fn validate_upload_path_blocks_symlinks_to_secret_targets() {
+        let dir = std::env::temp_dir().join(format!("tg-upload-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let secret = dir.join("private.key");
+        fs::write(&secret, b"super-secret").unwrap();
+        let link = dir.join("innocent.txt");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+
+        let err = validate_upload_path(&link, MAX_UPLOAD_DOC_BYTES).unwrap_err();
+        assert!(err.to_string().contains("blocked:"));
+
+        let ok_file = dir.join("report.txt");
+        fs::write(&ok_file, b"hello").unwrap();
+        assert!(validate_upload_path(&ok_file, MAX_UPLOAD_DOC_BYTES).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

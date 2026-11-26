@@ -360,6 +360,16 @@ pub struct RecentMessage {
     pub text: String,
 }
 
+/// Validates a conversation/session identifier against path traversal and CLI flag injection.
+pub fn is_valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 /// Returns up to the last `per_side` messages from Lucky and `per_side` from Ciel,
 /// preserved in chronological order.
 pub fn get_recent_messages(
@@ -367,6 +377,9 @@ pub fn get_recent_messages(
     session_id: &str,
     per_side: usize,
 ) -> Vec<RecentMessage> {
+    if !is_valid_session_id(session_id) {
+        return Vec::new();
+    }
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return Vec::new();
     };
@@ -705,5 +718,16 @@ mod tests {
         assert_eq!(rows[0].preview, "FINANCES");
         assert_eq!(rows[0].sort_ts, 1795629861);
         assert_eq!(rows[1].sort_ts, 0);
+    }
+
+    #[test]
+    fn valid_session_id_rejects_traversal_and_flags() {
+        assert!(is_valid_session_id("f6d98ebd-bf9f-43aa-9823-05700f99ea5f"));
+        assert!(is_valid_session_id("session_123"));
+        assert!(!is_valid_session_id(""));
+        assert!(!is_valid_session_id("--evil"));
+        assert!(!is_valid_session_id("../etc/passwd"));
+        assert!(!is_valid_session_id("foo/bar"));
+        assert!(!is_valid_session_id("a b"));
     }
 }
