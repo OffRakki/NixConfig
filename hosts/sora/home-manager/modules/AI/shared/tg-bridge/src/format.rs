@@ -17,31 +17,6 @@ pub fn format_thinking_blockquote(thinking: &str) -> Option<String> {
     ))
 }
 
-/// Formats an in-progress thinking trace as a Telegram collapsible `<blockquote expandable>` box.
-/// Keeps the tail when long so Lucky sees the latest reasoning live.
-pub fn format_live_thinking_blockquote(thinking: &str, status: Option<&str>) -> String {
-    const MAX_LIVE_CHARS: usize = 1600;
-    let trimmed = thinking.trim();
-    let mut header = "💭 <b>Thinking…</b>".to_string();
-    if let Some(st) = status.map(str::trim).filter(|s| !s.is_empty()) {
-        header.push_str(&format!(" <i>({})</i>", escape_html(st)));
-    }
-    if trimmed.is_empty() {
-        return format!("<blockquote expandable>{header}</blockquote>");
-    }
-    let count = trimmed.chars().count();
-    let body = if count <= MAX_LIVE_CHARS {
-        trimmed.to_string()
-    } else {
-        let tail: String = trimmed.chars().skip(count - MAX_LIVE_CHARS).collect();
-        format!("…{tail}")
-    };
-    format!(
-        "<blockquote expandable>{header}\n{}</blockquote>",
-        escape_html(&body)
-    )
-}
-
 /// Converts standard Markdown (as produced by LLMs) into Telegram-compatible HTML.
 ///
 /// Telegram's HTML parse mode supports: `<b>`, `<i>`, `<s>`, `<code>`, `<pre>`,
