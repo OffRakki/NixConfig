@@ -48,7 +48,7 @@ struct UsageWindow {
 pub struct LimitsStatus {
     /// Compact single-line text for Telegram `setMyShortDescription` (<= 120 chars).
     pub short_description: String,
-    /// Multi-line text for the silently pinned status message (line 1 = pinned bar preview).
+    /// Single-line text for the silently pinned status bar (no overflow in Telegram's preview).
     pub pinned_text: String,
 }
 
@@ -56,13 +56,11 @@ pub struct LimitsStatus {
 struct RenderedWindow {
     short_label: String,
     pct: Option<u8>,
-    reset_eta: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 struct ProviderSummary {
     short_name: &'static str,
-    detail_name: &'static str,
     windows: Vec<RenderedWindow>,
     stale: bool,
 }
@@ -92,20 +90,13 @@ pub fn read_limits_status_from_dir(dir: &Path, now_unix: i64) -> Option<LimitsSt
     if let Some(agy) = parse_provider_file(
         &dir.join("antigravity-usage.json"),
         "Agy",
-        "Agy (Gemini)",
         Some("gemini"),
         now_unix,
     ) {
         providers.push(agy);
     }
 
-    if let Some(oai) = parse_provider_file(
-        &dir.join("openai-usage.json"),
-        "OAI",
-        "OpenAI",
-        None,
-        now_unix,
-    ) {
+    if let Some(oai) = parse_provider_file(&dir.join("openai-usage.json"), "OAI", None, now_unix) {
         providers.push(oai);
     }
 
@@ -129,39 +120,23 @@ pub fn read_limits_status_from_dir(dir: &Path, now_unix: i64) -> Option<LimitsSt
         .collect();
 
     let compact_line = compact_parts.join(" | ");
+    let any_stale = providers.iter().any(|p| p.stale);
     let short_description = truncate_chars(&compact_line, SHORT_DESC_MAX_CHARS);
-
-    let mut pin_lines = Vec::with_capacity(providers.len() + 1);
-    pin_lines.push(format!("⚡ {compact_line}"));
-    for p in &providers {
-        let wins: Vec<String> = p
-            .windows
-            .iter()
-            .map(|w| match (w.pct, w.reset_eta.as_deref()) {
-                (Some(pct), Some(eta)) => format!("{} {pct}% (↻ {eta})", w.short_label),
-                (Some(pct), None) => format!("{} {pct}%", w.short_label),
-                (None, _) => format!("{} reset", w.short_label),
-            })
-            .collect();
-        let stale_suffix = if p.stale { " [stale]" } else { "" };
-        pin_lines.push(format!(
-            "• {}: {}{}",
-            p.detail_name,
-            wins.join(" · "),
-            stale_suffix
-        ));
-    }
+    let pinned_text = if any_stale {
+        format!("⚡ {compact_line} (stale)")
+    } else {
+        format!("⚡ {compact_line}")
+    };
 
     Some(LimitsStatus {
         short_description,
-        pinned_text: pin_lines.join("\n"),
+        pinned_text,
     })
 }
 
 fn parse_provider_file(
     path: &Path,
     short_name: &'static str,
-    detail_name: &'static str,
     preferred_group_id: Option<&str>,
     now_unix: i64,
 ) -> Option<ProviderSummary> {
@@ -197,7 +172,6 @@ fn parse_provider_file(
 
     Some(ProviderSummary {
         short_name,
-        detail_name,
         windows,
         stale,
     })
@@ -217,33 +191,14 @@ fn render_window(window: &UsageWindow, now_unix: i64) -> RenderedWindow {
         return RenderedWindow {
             short_label,
             pct: None,
-            reset_eta: None,
         };
     }
 
     let pct = window.used_percent.unwrap_or(0.0).clamp(0.0, 100.0).round() as u8;
-    let reset_eta = reset_unix.map(|r| format_duration(r.saturating_sub(now_unix)));
 
     RenderedWindow {
         short_label,
         pct: Some(pct),
-        reset_eta,
-    }
-}
-
-fn format_duration(secs: i64) -> String {
-    if secs <= 0 {
-        return "now".into();
-    }
-    let d = secs / 86_400;
-    let h = (secs % 86_400) / 3_600;
-    let m = (secs % 3_600) / 60;
-    if d > 0 {
-        format!("{d}d{h}h")
-    } else if h > 0 {
-        format!("{h}h{m}m")
-    } else {
-        format!("{m}m")
     }
 }
 
@@ -329,14 +284,10 @@ mod tests {
             "Agy 5h 26% · W 16% | OAI 5h 12% · W —"
         );
         assert!(status.short_description.chars().count() <= SHORT_DESC_MAX_CHARS);
-        assert!(
-            status
-                .pinned_text
-                .starts_with("⚡ Agy 5h 26% · W 16% | OAI 5h 12% · W —\n")
+        assert_eq!(
+            status.pinned_text,
+            "⚡ Agy 5h 26% · W 16% | OAI 5h 12% · W —"
         );
-        assert!(status.pinned_text.contains("• Agy (Gemini): 5h 26% (↻"));
-        assert!(status.pinned_text.contains("• OpenAI: 5h 12% (↻"));
-        assert!(status.pinned_text.contains("W reset"));
 
         let _ = fs::remove_dir_all(&dir);
     }
