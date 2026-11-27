@@ -72,19 +72,6 @@ ShellRoot {
             ? WlrKeyboardFocus.Exclusive
             : WlrKeyboardFocus.None
 
-        // Release focus cleanly when clicking outside the HUD onto a tiled window.
-        HyprlandFocusGrab {
-            windows: [win]
-            active: VoiceService.focusNeeded && !VoiceService.modalActive
-            onCleared: {
-                VoiceService.typingFocused = false
-                if (VoiceService.sessionPickerOpen)
-                    VoiceService.closeSessionPicker()
-                if (VoiceService.pickerMode.length > 0)
-                    VoiceService.closePicker()
-            }
-        }
-
         // Only intercept mouse input inside the visible pill/drawer/modal card.
         mask: Region {
             item: hudStack
