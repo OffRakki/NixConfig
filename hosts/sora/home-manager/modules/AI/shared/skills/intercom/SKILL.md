@@ -13,7 +13,7 @@ Use the local `pi-intercom` broker for targeted 1:1 coordination between live ag
 
 ### 1. Discover connected sessions first
 
-List connected sessions before sending so targets, working directories, models, and live status are verified rather than guessed.
+List connected sessions before sending so targets, working directories, models, and live status are verified rather than guessed. When `jj st` or `jj log` shows active uncommitted work from another session in the same repository, check `intercom` (`list` / `inbox`) and align change/file ownership before mutating `@`.
 
 ### 2. Fire-and-forget vs synchronous ask
 

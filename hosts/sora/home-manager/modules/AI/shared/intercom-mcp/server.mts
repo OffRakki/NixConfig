@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -73,10 +73,31 @@ const shortTag = randomBytes(2).toString("hex");
 let sessionName = process.env.PI_INTERCOM_SESSION_NAME?.trim() || `agy-${folderSlug}-${shortTag}`;
 let isCustomName = Boolean(process.env.PI_INTERCOM_SESSION_NAME?.trim());
 
+function findHostAgyPid(startPid = process.ppid): number | null {
+  let cur = startPid;
+  for (let depth = 0; depth < 6 && Number.isInteger(cur) && cur > 1; depth++) {
+    try {
+      const comm = readFileSync(`/proc/${cur}/comm`, "utf8").trim();
+      if (comm === "agy") return cur;
+      const stat = readFileSync(`/proc/${cur}/stat`, "utf8");
+      const closeParen = stat.lastIndexOf(")");
+      if (closeParen === -1) break;
+      const fields = stat.slice(closeParen + 2).trim().split(/\s+/);
+      const ppid = Number.parseInt(fields[1] ?? "", 10);
+      if (!Number.isInteger(ppid) || ppid <= 1 || ppid === cur) break;
+      cur = ppid;
+    } catch {
+      break;
+    }
+  }
+  return null;
+}
+
+const hostAgyPid = findHostAgyPid();
 const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 const inboxDir = join(agentDir, "intercom", "agy-inbox");
 const cwdHash = createHash("sha256").update(cwd).digest("hex").slice(0, 16);
-const inboxFile = join(inboxDir, `${cwdHash}-${process.pid}.json`);
+const inboxFile = join(inboxDir, `${cwdHash}-${hostAgyPid ?? process.pid}.json`);
 
 const client = new IntercomClient();
 const inbox: BufferedItem[] = [];
@@ -98,6 +119,7 @@ function persistUnreadInbox(): void {
       tmp,
       JSON.stringify({
         pid: process.pid,
+        ...(hostAgyPid !== null ? { hostPid: hostAgyPid } : {}),
         cwd,
         sessionName,
         messages: unread.map((m) => ({

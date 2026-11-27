@@ -85,6 +85,8 @@ Classify `@` before touching files:
 
 When existing work is ambiguous or unrelated, preserve it in place and start a fresh `@` with `jj new`. Never squash, abandon, restore, or redescribe existing work merely to obtain a clean state.
 
+If `@` has uncommitted work from another task or `jj log` shows concurrent activity in the same repo, check live peer sessions via `intercom` (`list` / `inbox`) before mutating `@` or shared files, and align change/file ownership (or isolate in a separate `jj workspace`) instead of racing on `@`.
+
 ## Blessed coding workflow: describe first, close with new
 
 Use one workflow consistently:

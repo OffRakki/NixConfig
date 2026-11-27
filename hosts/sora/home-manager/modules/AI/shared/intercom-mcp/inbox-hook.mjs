@@ -21,6 +21,26 @@ function isPidAlive(pid) {
   }
 }
 
+function findHostAgyPid(startPid = process.ppid) {
+  let cur = startPid;
+  for (let depth = 0; depth < 6 && Number.isInteger(cur) && cur > 1; depth++) {
+    try {
+      const comm = readFileSync(`/proc/${cur}/comm`, "utf8").trim();
+      if (comm === "agy") return cur;
+      const stat = readFileSync(`/proc/${cur}/stat`, "utf8");
+      const closeParen = stat.lastIndexOf(")");
+      if (closeParen === -1) break;
+      const fields = stat.slice(closeParen + 2).trim().split(/\s+/);
+      const ppid = Number.parseInt(fields[1] ?? "", 10);
+      if (!Number.isInteger(ppid) || ppid <= 1 || ppid === cur) break;
+      cur = ppid;
+    } catch {
+      break;
+    }
+  }
+  return null;
+}
+
 function main() {
   const raw = readStdin().trim();
   if (!raw) {
@@ -45,6 +65,7 @@ function main() {
   const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
   const inboxDir = join(agentDir, "intercom", "agy-inbox");
   const cwdHash = createHash("sha256").update(resolve(cwd)).digest("hex").slice(0, 16);
+  const callerHostPid = findHostAgyPid();
 
   let files;
   try {
@@ -61,6 +82,13 @@ function main() {
       const data = JSON.parse(readFileSync(fullPath, "utf8"));
       if (!isPidAlive(data.pid)) {
         rmSync(fullPath, { force: true });
+        continue;
+      }
+      if (
+        callerHostPid !== null &&
+        Number.isInteger(data.hostPid) &&
+        data.hostPid !== callerHostPid
+      ) {
         continue;
       }
       if (Array.isArray(data.messages) && data.messages.length > 0) {

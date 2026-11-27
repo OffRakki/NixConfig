@@ -44,7 +44,7 @@ Runtime files under `~/.pi/agent/` are outputs, not sources; never edit them.
 | `rinco-pi-sakura` | Sakura Macaron theme and animated header |
 
 `rea-agents` stays in the shared npm closure (`AI/shared/tools.nix`) rather than Pi's extension list: it provides the shared `rea` CLI, Pi's `mcp.json` REA server, and the shared `reverse-engineer-anything` skill.
-`@groeponline/pi-agent-orchestrator`, `@juanibiapina/pi-extension-settings`, and `pi-invisible-continue` were retired from Pi's extensions; portable workflows (`orchestration`, `council-mode`, `review-loop`, `real-product-showcase`, `structured-clarification`, `browser`, `web-research`, `intercom`, `context-compression`, `ollama`) live under `AI/shared/skills/` for all harnesses. Multi-agent dispatch still requires authorization.
+`@groeponline/pi-agent-orchestrator`, `@juanibiapina/pi-extension-settings`, and `pi-invisible-continue` were retired from Pi's npm packages; invisible `/continue` now lives locally in `extensions/continue.ts`, while portable workflows (`orchestration`, `council-mode`, `review-loop`, `real-product-showcase`, `structured-clarification`, `browser`, `web-research`, `intercom`, `context-compression`, `ollama`) live under `AI/shared/skills/` for all harnesses. Multi-agent dispatch still requires authorization.
 
 `billion-context` runs its native Pi entry in-process by default. Nix disables
 its self-updater and advisory force-installer, persists its local session store,
