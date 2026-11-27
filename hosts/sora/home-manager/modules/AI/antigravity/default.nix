@@ -151,13 +151,13 @@ in {
           agy-voice = {
             name = "Antigravity Voice";
             genericName = "Voice AI Coding Assistant";
-            comment = "Local voice TUI for Antigravity CLI";
-            exec = "kitty --directory /home/rakki/Projects/NixConfig -e agy-voice --duplex";
+            comment = "Local voice HUD overlay for Antigravity CLI";
+            exec = "agy-voice --cwd /home/rakki/Projects/NixConfig --duplex";
             icon = "audio-input-microphone";
             terminal = false;
             categories = [
               "Development"
-              "ConsoleOnly"
+              "Utility"
             ];
             type = "Application";
           };

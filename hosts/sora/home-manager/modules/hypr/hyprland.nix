@@ -220,6 +220,7 @@ in {
         hl.layer_rule({ match = {namespace = "hyprpaper"}, animation = "fade" })
         hl.layer_rule({ match = {namespace = "^noctalia-(bar-.*|panel|attached-panel)$"}, ignore_alpha = 0.5, blur = true, blur_popups = true })
         hl.layer_rule({ match = {namespace = "app-launcher"}, animation = "fade", blur = true, ignore_alpha = 0.25 })
+        hl.layer_rule({ match = {namespace = "agy-voice"}, animation = "fade", blur = true, ignore_alpha = 0.25 })
 
         local suppressMaximizeRule = hl.window_rule({
             -- Ignore maximize requests from all apps.
@@ -552,6 +553,9 @@ in {
         -- "${mod} + SHIFT + D",                hl.dsp.exec_cmd("pkill wofi || wofi --show drun -G --insensitive" -- Main Menu))
         hl.bind("${mod} + D",                   hl.dsp.exec_cmd("${lib.getExe appLauncher}"))
         hl.bind("${mod} + SHIFT + P",           hl.dsp.exec_cmd("${lib.getExe appLauncher} --passwords"))
+        hl.bind("${mod} + A",                   hl.dsp.exec_cmd("agy-voice --cwd /home/rakki/Projects/NixConfig --duplex"))
+        hl.bind("${mod} + SHIFT + A",           hl.dsp.exec_cmd("agy-voice --cwd /home/rakki/Projects/NixConfig --duplex --ptt-press"))
+        hl.bind("${mod} + SHIFT + A",           hl.dsp.exec_cmd("agy-voice --ptt-release"), { release = true })
         hl.bind("${mod} + ALT + D",             hl.dsp.exec_cmd("pkill wofi || wofi --show run -G --insensitive")) -- Main Menu
         hl.bind("${mod} + V",                   hl.dsp.exec_cmd("pkill clipse & ${terminal} --class middleFloat -e clipse"))
         hl.bind("${mod} + RETURN",              hl.dsp.exec_cmd("${terminal}")) -- terminal

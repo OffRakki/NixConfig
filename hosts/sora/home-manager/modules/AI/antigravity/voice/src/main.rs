@@ -1,9 +1,10 @@
-//! `agy-voice`: local CPU-pinned Rust voice TUI (Silero VAD + Whisper.cpp +
-//! Kokoro-82M) delegating directly to Antigravity CLI over `agy acp`.
+//! `agy-voice`: local CPU-pinned Rust voice HUD overlay & TUI (Silero VAD +
+//! Whisper.cpp + Kokoro-82M) delegating directly to Antigravity CLI over `agy acp`.
 
 mod acp;
 mod audio;
 mod models;
+mod overlay;
 mod pi;
 mod sherpa;
 mod speech;
@@ -23,13 +24,14 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use models::{resolve_models, setup_models};
+use overlay::OverlayAction;
 use pi::PiClient;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use sherpa::{KokoroTts, SileroVad, VadOptions};
 use speech::{SentenceStream, looks_portuguese};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -53,12 +55,40 @@ enum CliBackend {
 #[command(
     name = "agy-voice",
     version,
-    about = "Local voice TUI for Antigravity CLI using Silero VAD, Whisper.cpp, and Kokoro-82M over agy acp"
+    about = "Local voice Wayland HUD overlay & TUI for Antigravity CLI (Silero VAD, Whisper.cpp, Kokoro-82M)"
 )]
 struct Cli {
     /// Download required local models (Silero VAD, Kokoro-82M int8, Whisper small-q5_1) and exit
     #[arg(long)]
     setup_models: bool,
+
+    /// Run the classic Ratatui terminal UI instead of the Quickshell Wayland HUD overlay
+    #[arg(long)]
+    tui: bool,
+
+    /// Internal headless JSON-lines engine spawned by the Quickshell overlay
+    #[arg(long, hide = true)]
+    engine: bool,
+
+    /// Keep the Quickshell overlay process attached in the foreground
+    #[arg(long)]
+    foreground: bool,
+
+    /// Stop any running Quickshell voice overlay instance and exit
+    #[arg(long)]
+    stop: bool,
+
+    /// Toggle the expanded transcript & prompt drawer on the voice overlay
+    #[arg(long)]
+    drawer: bool,
+
+    /// Global Push-to-Talk / interrupt key-down trigger
+    #[arg(long)]
+    ptt_press: bool,
+
+    /// Global Push-to-Talk key-up trigger
+    #[arg(long)]
+    ptt_release: bool,
 
     /// Initial agent backend to route prompts to (switchable live with `r`)
     #[arg(long, value_enum, default_value_t = CliBackend::Agy)]
@@ -141,7 +171,71 @@ struct Cli {
     vad_model: Option<PathBuf>,
 }
 
-enum AppEvent {
+impl Cli {
+    fn to_engine_args(&self, cwd: &Path) -> Vec<String> {
+        let mut args = vec![
+            "--engine".to_string(),
+            "--backend".to_string(),
+            match self.backend {
+                CliBackend::Agy => "agy".to_string(),
+                CliBackend::Pi => "pi".to_string(),
+            },
+            "--mode".to_string(),
+            match self.mode {
+                CliMode::Vad => "vad".to_string(),
+                CliMode::Ptt => "ptt".to_string(),
+            },
+            "--vad-threshold".to_string(),
+            self.vad_threshold.to_string(),
+            "--vad-preroll-ms".to_string(),
+            self.vad_preroll_ms.to_string(),
+            "--vad-silence-ms".to_string(),
+            self.vad_silence_ms.to_string(),
+            "--threads".to_string(),
+            self.threads.to_string(),
+            "--lang".to_string(),
+            self.lang.clone(),
+            "--speaker-en".to_string(),
+            self.speaker_en.to_string(),
+            "--speaker-pt".to_string(),
+            self.speaker_pt.to_string(),
+            "--speed".to_string(),
+            self.speed.to_string(),
+            "--max-spoken-chars".to_string(),
+            self.max_spoken_chars.to_string(),
+            "--model".to_string(),
+            self.model.clone(),
+            "--effort".to_string(),
+            self.effort.clone(),
+            "--cwd".to_string(),
+            cwd.to_string_lossy().into_owned(),
+        ];
+        if self.duplex {
+            args.push("--duplex".to_string());
+        }
+        if self.ask_permissions {
+            args.push("--ask-permissions".to_string());
+        }
+        if self.no_tts {
+            args.push("--no-tts".to_string());
+        }
+        if let Some(p) = &self.whisper_model {
+            args.push("--whisper-model".to_string());
+            args.push(p.to_string_lossy().into_owned());
+        }
+        if let Some(p) = &self.kokoro_dir {
+            args.push("--kokoro-dir".to_string());
+            args.push(p.to_string_lossy().into_owned());
+        }
+        if let Some(p) = &self.vad_model {
+            args.push("--vad-model".to_string());
+            args.push(p.to_string_lossy().into_owned());
+        }
+        args
+    }
+}
+
+pub(crate) enum AppEvent {
     MicRms(f32),
     VadSpeechStart,
     VadSpeechEnd,
@@ -152,9 +246,11 @@ enum AppEvent {
     TtsFinished,
     TtsError(String),
     Backend(RouterBackend, AcpEvent),
+    EngineCmd(overlay::EngineCommand),
+    StdinClosed,
 }
 
-struct BackendRouter {
+pub(crate) struct BackendRouter {
     active: RouterBackend,
     agy: Option<AcpClient>,
     pi: Option<PiClient>,
@@ -322,18 +418,178 @@ impl BackendRouter {
     }
 }
 
-enum TtsCommand {
+pub(crate) enum TtsCommand {
     Speak(String),
     Shutdown,
 }
 
-struct MicControl {
-    mode: Mutex<MicMode>,
-    muted: AtomicBool,
-    ptt_active: AtomicBool,
-    is_speaking: AtomicBool,
-    duplex: AtomicBool,
-    shutdown: AtomicBool,
+pub(crate) struct MicControl {
+    pub(crate) mode: Mutex<MicMode>,
+    pub(crate) muted: AtomicBool,
+    pub(crate) ptt_active: AtomicBool,
+    pub(crate) ptt_discard: AtomicBool,
+    pub(crate) is_speaking: AtomicBool,
+    pub(crate) duplex: AtomicBool,
+    pub(crate) shutdown: AtomicBool,
+}
+
+pub(crate) struct VoiceRuntime {
+    pub(crate) initial_backend: RouterBackend,
+    pub(crate) initial_mode: MicMode,
+    pub(crate) duplex: bool,
+    pub(crate) router: BackendRouter,
+    pub(crate) mic_ctrl: Arc<MicControl>,
+    pub(crate) tts_cancel: Arc<AtomicBool>,
+    pub(crate) tts_tx: mpsc::Sender<TtsCommand>,
+    pub(crate) stt_tx: mpsc::Sender<Vec<f32>>,
+    pub(crate) app_tx: mpsc::Sender<AppEvent>,
+    pub(crate) app_rx: mpsc::Receiver<AppEvent>,
+    mic_handle: thread::JoinHandle<()>,
+    stt_handle: thread::JoinHandle<()>,
+    tts_handle: thread::JoinHandle<()>,
+}
+
+impl VoiceRuntime {
+    fn start(cli: &Cli, cwd: PathBuf, emit_boot: bool) -> Result<Self> {
+        let initial_backend = match cli.backend {
+            CliBackend::Agy => RouterBackend::Agy,
+            CliBackend::Pi => RouterBackend::Pi,
+        };
+        let initial_mode = match cli.mode {
+            CliMode::Vad => MicMode::Vad,
+            CliMode::Ptt => MicMode::Ptt,
+        };
+
+        let notify = |msg: &str| {
+            if emit_boot {
+                overlay::emit_boot_notice(initial_backend, initial_mode, cli.duplex, msg);
+            } else {
+                eprintln!("{msg}");
+            }
+        };
+
+        let bundle = match resolve_models(
+            cli.whisper_model.as_deref(),
+            cli.kokoro_dir.as_deref(),
+            cli.vad_model.as_deref(),
+        ) {
+            Ok(b) => b,
+            Err(err) => {
+                notify(&format!(
+                    "{err} (run `agy-voice --setup-models` once to fetch local models)"
+                ));
+                return Err(err);
+            }
+        };
+
+        notify("Loading Silero VAD…");
+        let vad_opts = VadOptions {
+            threshold: cli.vad_threshold.clamp(0.05, 0.95),
+            min_silence_duration: (cli.vad_silence_ms.clamp(250, 5000) as f32) / 1000.0,
+            ..VadOptions::default()
+        };
+        let vad = SileroVad::new(&bundle.vad_model, &vad_opts)?;
+
+        notify(&format!(
+            "Warming Whisper STT (CPU, {} threads)…",
+            cli.threads
+        ));
+        let stt = Arc::new(WhisperStt::start(
+            &bundle.whisper_model,
+            cli.threads,
+            &cli.lang,
+        )?);
+
+        let tts_engine = if cli.no_tts {
+            None
+        } else {
+            notify(&format!("Loading Kokoro-82M TTS (CPU, {} threads)…", cli.threads));
+            Some(KokoroTts::new(&bundle.kokoro, cli.threads as i32, "en")?)
+        };
+
+        let (app_tx, app_rx) = mpsc::channel::<AppEvent>();
+
+        match initial_backend {
+            RouterBackend::Agy => notify(&format!(
+                "Connecting to `agy acp` ({}, effort={})…",
+                cli.model, cli.effort
+            )),
+            RouterBackend::Pi => notify("Connecting to `pi --mode rpc`…"),
+        }
+        let router = BackendRouter::new(
+            initial_backend,
+            cwd,
+            cli.model.clone(),
+            cli.effort.clone(),
+            !cli.ask_permissions,
+            app_tx.clone(),
+        )?;
+
+        let mic_ctrl = Arc::new(MicControl {
+            mode: Mutex::new(initial_mode),
+            muted: AtomicBool::new(false),
+            ptt_active: AtomicBool::new(false),
+            ptt_discard: AtomicBool::new(false),
+            is_speaking: AtomicBool::new(false),
+            duplex: AtomicBool::new(cli.duplex),
+            shutdown: AtomicBool::new(false),
+        });
+
+        let tts_cancel = Arc::new(AtomicBool::new(false));
+        let (tts_tx, tts_rx) = mpsc::channel::<TtsCommand>();
+        let tts_handle = spawn_tts_worker(
+            tts_engine,
+            bundle.kokoro.clone(),
+            cli.threads as i32,
+            tts_rx,
+            Arc::clone(&tts_cancel),
+            Arc::clone(&mic_ctrl),
+            app_tx.clone(),
+            cli.speaker_en,
+            cli.speaker_pt,
+            cli.speed,
+        );
+
+        let (stt_tx, stt_rx) = mpsc::channel::<Vec<f32>>();
+        let stt_handle = spawn_stt_worker(Arc::clone(&stt), stt_rx, app_tx.clone());
+
+        let preroll_samples = ((cli.vad_preroll_ms as usize) * CAPTURE_SAMPLE_RATE as usize) / 1000;
+        let mic_handle = spawn_mic_worker(
+            vad,
+            Arc::clone(&mic_ctrl),
+            Arc::clone(&tts_cancel),
+            preroll_samples,
+            stt_tx.clone(),
+            app_tx.clone(),
+        );
+
+        Ok(Self {
+            initial_backend,
+            initial_mode,
+            duplex: cli.duplex,
+            router,
+            mic_ctrl,
+            tts_cancel,
+            tts_tx,
+            stt_tx,
+            app_tx,
+            app_rx,
+            mic_handle,
+            stt_handle,
+            tts_handle,
+        })
+    }
+
+    pub(crate) fn shutdown(self) {
+        self.mic_ctrl.shutdown.store(true, Ordering::Relaxed);
+        self.tts_cancel.store(true, Ordering::Relaxed);
+        let _ = self.tts_tx.send(TtsCommand::Shutdown);
+        drop(self.stt_tx);
+        drop(self.router);
+        let _ = self.mic_handle.join();
+        let _ = self.stt_handle.join();
+        let _ = self.tts_handle.join();
+    }
 }
 
 fn main() -> Result<()> {
@@ -348,116 +604,33 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let bundle = match resolve_models(
-        cli.whisper_model.as_deref(),
-        cli.kokoro_dir.as_deref(),
-        cli.vad_model.as_deref(),
-    ) {
-        Ok(b) => b,
-        Err(err) => {
-            eprintln!("{err}");
-            eprintln!("Tip: run `agy-voice --setup-models` once to fetch the local models.");
-            return Err(err);
-        }
-    };
-
-    let cwd = match cli.cwd {
-        Some(p) => p,
+    let cwd = match &cli.cwd {
+        Some(p) => p.clone(),
         None => std::env::current_dir().context("failed to read current directory")?,
     };
 
-    // Load local engines before entering raw terminal mode so startup errors stay readable.
-    eprintln!("Loading Silero VAD...");
-    let vad_opts = VadOptions {
-        threshold: cli.vad_threshold.clamp(0.05, 0.95),
-        min_silence_duration: (cli.vad_silence_ms.clamp(250, 5000) as f32) / 1000.0,
-        ..VadOptions::default()
-    };
-    let vad = SileroVad::new(&bundle.vad_model, &vad_opts)?;
-
-    eprintln!(
-        "Starting warm whisper-server (CPU, {} threads)...",
-        cli.threads
-    );
-    let stt = Arc::new(WhisperStt::start(
-        &bundle.whisper_model,
-        cli.threads,
-        &cli.lang,
-    )?);
-
-    let tts_engine = if cli.no_tts {
-        None
-    } else {
-        eprintln!("Loading Kokoro-82M TTS (CPU, {} threads)...", cli.threads);
-        Some(KokoroTts::new(&bundle.kokoro, cli.threads as i32, "en")?)
-    };
-
-    let (app_tx, app_rx) = mpsc::channel::<AppEvent>();
-    let initial_backend = match cli.backend {
-        CliBackend::Agy => RouterBackend::Agy,
-        CliBackend::Pi => RouterBackend::Pi,
-    };
-
-    match initial_backend {
-        RouterBackend::Agy => eprintln!(
-            "Connecting to `agy acp` ({}, effort={})...",
-            cli.model, cli.effort
-        ),
-        RouterBackend::Pi => eprintln!("Connecting to `pi --mode rpc`..."),
+    if !cli.tui && !cli.engine {
+        let action = if cli.stop {
+            OverlayAction::Stop
+        } else if cli.ptt_release {
+            OverlayAction::PttRelease
+        } else if cli.ptt_press {
+            OverlayAction::PttPress
+        } else if cli.drawer {
+            OverlayAction::ToggleDrawer
+        } else {
+            OverlayAction::Toggle
+        };
+        let engine_args = cli.to_engine_args(&cwd);
+        return overlay::run_overlay_cli(action, cli.foreground, &engine_args);
     }
-    let mut router = BackendRouter::new(
-        initial_backend,
-        cwd,
-        cli.model.clone(),
-        cli.effort.clone(),
-        !cli.ask_permissions,
-        app_tx.clone(),
-    )?;
 
-    let initial_mode = match cli.mode {
-        CliMode::Vad => MicMode::Vad,
-        CliMode::Ptt => MicMode::Ptt,
-    };
+    if cli.engine {
+        let rt = VoiceRuntime::start(&cli, cwd, true)?;
+        return overlay::run_engine(rt, cli.max_spoken_chars);
+    }
 
-    let mic_ctrl = Arc::new(MicControl {
-        mode: Mutex::new(initial_mode),
-        muted: AtomicBool::new(false),
-        ptt_active: AtomicBool::new(false),
-        is_speaking: AtomicBool::new(false),
-        duplex: AtomicBool::new(cli.duplex),
-        shutdown: AtomicBool::new(false),
-    });
-
-    // TTS worker thread
-    let tts_cancel = Arc::new(AtomicBool::new(false));
-    let (tts_tx, tts_rx) = mpsc::channel::<TtsCommand>();
-    let tts_handle = spawn_tts_worker(
-        tts_engine,
-        bundle.kokoro.clone(),
-        cli.threads as i32,
-        tts_rx,
-        Arc::clone(&tts_cancel),
-        Arc::clone(&mic_ctrl),
-        app_tx.clone(),
-        cli.speaker_en,
-        cli.speaker_pt,
-        cli.speed,
-    );
-
-    // STT worker thread
-    let (stt_tx, stt_rx) = mpsc::channel::<Vec<f32>>();
-    let stt_handle = spawn_stt_worker(Arc::clone(&stt), stt_rx, app_tx.clone());
-
-    // Audio capture + Silero VAD thread
-    let preroll_samples = ((cli.vad_preroll_ms as usize) * CAPTURE_SAMPLE_RATE as usize) / 1000;
-    let mic_handle = spawn_mic_worker(
-        vad,
-        Arc::clone(&mic_ctrl),
-        Arc::clone(&tts_cancel),
-        preroll_samples,
-        stt_tx.clone(),
-        app_tx.clone(),
-    );
+    let mut rt = VoiceRuntime::start(&cli, cwd, false)?;
 
     // Install panic hook so terminal always restores cleanly.
     let prev_hook = std::panic::take_hook();
@@ -474,7 +647,7 @@ fn main() -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
-    let mut state = AppState::new(initial_backend, initial_mode, cli.duplex);
+    let mut state = AppState::new(rt.initial_backend, rt.initial_mode, rt.duplex);
     let mut sentences = SentenceStream::new(cli.max_spoken_chars);
     let mut turn_active = false;
     let mut active_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -482,8 +655,9 @@ fn main() -> Result<()> {
     let run_result = (|| -> Result<()> {
         loop {
             // Drain all pending background events before redraw.
-            while let Ok(ev) = app_rx.try_recv() {
+            while let Ok(ev) = rt.app_rx.try_recv() {
                 match ev {
+                    AppEvent::EngineCmd(_) | AppEvent::StdinClosed => {}
                     AppEvent::MicRms(rms) => {
                         state.rms = rms;
                     }
@@ -507,10 +681,10 @@ fn main() -> Result<()> {
                         } else {
                             submit_prompt(
                                 &text,
-                                &router,
+                                &rt.router,
                                 &mut state,
                                 &mut sentences,
-                                &tts_cancel,
+                                &rt.tts_cancel,
                                 &mut turn_active,
                             );
                         }
@@ -543,7 +717,7 @@ fn main() -> Result<()> {
                             model_label,
                         } => {
                             if let Some(m) = model_label {
-                                router.record_model(source, m.clone());
+                                rt.router.record_model(source, m.clone());
                                 if source == state.router {
                                     state.model_label = m;
                                 }
@@ -565,13 +739,13 @@ fn main() -> Result<()> {
                             // conversational responses once tool work settles.
                             if active_tools.is_empty() {
                                 for sentence in sentences.push_delta(&delta) {
-                                    let _ = tts_tx.send(TtsCommand::Speak(sentence));
+                                    let _ = rt.tts_tx.send(TtsCommand::Speak(sentence));
                                 }
                             }
                         }
                         AcpEvent::Thinking => {
                             if source == state.router
-                                && !mic_ctrl.is_speaking.load(Ordering::Relaxed)
+                                && !rt.mic_ctrl.is_speaking.load(Ordering::Relaxed)
                             {
                                 state.status = AgentStatus::Thinking;
                             }
@@ -597,7 +771,7 @@ fn main() -> Result<()> {
                             state.upsert_tool_call(id, title, status);
                         }
                         AcpEvent::Usage { used, size } => {
-                            router.record_usage(source, used, size);
+                            rt.router.record_usage(source, used, size);
                             if source == state.router {
                                 state.tokens_used = used;
                                 state.tokens_limit = size;
@@ -613,7 +787,7 @@ fn main() -> Result<()> {
                                 continue;
                             }
                             let spoken = format!("Selection requested: {}", req.title);
-                            let _ = tts_tx.send(TtsCommand::Speak(spoken));
+                            let _ = rt.tts_tx.send(TtsCommand::Speak(spoken));
                             state.modal = Some(ModalState {
                                 request: req,
                                 selected: 0,
@@ -627,14 +801,14 @@ fn main() -> Result<()> {
                             active_tools.clear();
                             state.streaming_assistant = None;
                             for tail in sentences.flush() {
-                                let _ = tts_tx.send(TtsCommand::Speak(tail));
+                                let _ = rt.tts_tx.send(TtsCommand::Speak(tail));
                             }
                             if let Some(err) = error {
                                 state.push_entry(Role::System, format!("Error: {err}"));
                             } else if stop_reason == "cancelled" {
                                 state.push_entry(Role::System, "Turn cancelled.");
                             }
-                            if !mic_ctrl.is_speaking.load(Ordering::Relaxed) {
+                            if !rt.mic_ctrl.is_speaking.load(Ordering::Relaxed) {
                                 state.status = idle_status(&state);
                             }
                         }
@@ -663,10 +837,10 @@ fn main() -> Result<()> {
                 && handle_key(
                     key,
                     &mut state,
-                    &mic_ctrl,
-                    &mut router,
+                    &rt.mic_ctrl,
+                    &mut rt.router,
                     &mut sentences,
-                    &tts_cancel,
+                    &rt.tts_cancel,
                     &mut turn_active,
                 )
             {
@@ -676,24 +850,16 @@ fn main() -> Result<()> {
         Ok(())
     })();
 
-    // Clean teardown
-    mic_ctrl.shutdown.store(true, Ordering::Relaxed);
-    tts_cancel.store(true, Ordering::Relaxed);
-    let _ = tts_tx.send(TtsCommand::Shutdown);
-    drop(stt_tx);
-
     let _ = disable_raw_mode();
     let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
     let _ = terminal.show_cursor();
 
-    let _ = mic_handle.join();
-    let _ = stt_handle.join();
-    let _ = tts_handle.join();
+    rt.shutdown();
 
     run_result
 }
 
-fn idle_status(state: &AppState) -> AgentStatus {
+pub(crate) fn idle_status(state: &AppState) -> AgentStatus {
     if state.muted {
         AgentStatus::Muted
     } else if state.ptt_active {
@@ -703,7 +869,7 @@ fn idle_status(state: &AppState) -> AgentStatus {
     }
 }
 
-fn submit_prompt(
+pub(crate) fn submit_prompt(
     text: &str,
     router: &BackendRouter,
     state: &mut AppState,
@@ -903,6 +1069,7 @@ fn handle_key(
                 let _ = router.cancel();
             }
             if state.ptt_active {
+                mic_ctrl.ptt_discard.store(true, Ordering::Relaxed);
                 state.ptt_active = false;
                 mic_ctrl.ptt_active.store(false, Ordering::Relaxed);
             }
@@ -960,17 +1127,6 @@ fn spawn_mic_worker(
             let rms = frame_rms(&frame);
             let _ = app_tx.send(AppEvent::MicRms(rms));
 
-            if ctrl.muted.load(Ordering::Relaxed) {
-                if was_speech {
-                    vad.reset();
-                    history.clear();
-                    was_speech = false;
-                }
-                ptt_buf.clear();
-                was_ptt = false;
-                continue;
-            }
-
             let ptt_now = ctrl.ptt_active.load(Ordering::Relaxed);
             if ptt_now {
                 if !was_ptt {
@@ -984,10 +1140,23 @@ fn spawn_mic_worker(
                 continue;
             } else if was_ptt {
                 was_ptt = false;
-                if !ptt_buf.is_empty() {
+                let discard = ctrl.ptt_discard.swap(false, Ordering::Relaxed);
+                if discard {
+                    ptt_buf.clear();
+                } else if !ptt_buf.is_empty() {
                     let utterance = std::mem::take(&mut ptt_buf);
                     let _ = stt_tx.send(utterance);
                 }
+                continue;
+            }
+
+            if ctrl.muted.load(Ordering::Relaxed) {
+                if was_speech {
+                    vad.reset();
+                    history.clear();
+                    was_speech = false;
+                }
+                ptt_buf.clear();
                 continue;
             }
 

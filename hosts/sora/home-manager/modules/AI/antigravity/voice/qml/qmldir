@@ -1,0 +1,5 @@
+singleton ThemeService 1.0 ThemeService.qml
+singleton VoiceService 1.0 VoiceService.qml
+WaveformMeter 1.0 WaveformMeter.qml
+TranscriptView 1.0 TranscriptView.qml
+ModalCard 1.0 ModalCard.qml
