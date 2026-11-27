@@ -34,6 +34,7 @@ Singleton {
         case "hearing_speech":
             return root.purple
         case "recording_ptt":
+        case "error":
             return root.red
         case "transcribing":
             return root.cyan

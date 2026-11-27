@@ -191,6 +191,7 @@ in {
             mode = "0700";
           }
           ".gemini/config"
+          ".local/share/agy-voice"
           {
             directory = ".config/antigravity";
             mode = "0700";

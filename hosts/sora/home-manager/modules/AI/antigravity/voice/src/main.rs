@@ -23,7 +23,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use models::{resolve_models, setup_models};
+use models::{resolve_models, setup_models, setup_models_with_progress};
 use overlay::OverlayAction;
 use pi::PiClient;
 use ratatui::Terminal;
@@ -474,10 +474,18 @@ impl VoiceRuntime {
             cli.vad_model.as_deref(),
         ) {
             Ok(b) => b,
+            Err(err) if cli.kokoro_dir.is_none() && cli.vad_model.is_none() => {
+                notify("Local voice models missing — running automatic first-time download…");
+                match setup_models_with_progress(cli.whisper_model.as_deref(), &notify) {
+                    Ok(b) => b,
+                    Err(dl_err) => {
+                        notify(&format!("Model download failed: {dl_err} ( was: {err} )"));
+                        return Err(dl_err);
+                    }
+                }
+            }
             Err(err) => {
-                notify(&format!(
-                    "{err} (run `agy-voice --setup-models` once to fetch local models)"
-                ));
+                notify(&format!("{err}"));
                 return Err(err);
             }
         };

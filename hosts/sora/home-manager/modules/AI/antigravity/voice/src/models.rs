@@ -157,11 +157,22 @@ fn download_file(url: &str, dest: &Path) -> Result<()> {
 }
 
 pub fn setup_models(whisper_override: Option<&Path>) -> Result<ModelBundle> {
+    setup_models_with_progress(whisper_override, |msg| eprintln!("{msg}"))
+}
+
+pub fn setup_models_with_progress<F>(
+    whisper_override: Option<&Path>,
+    mut progress: F,
+) -> Result<ModelBundle>
+where
+    F: FnMut(&str),
+{
     let root = data_root();
     fs::create_dir_all(&root)?;
 
     let vad_path = root.join("silero_vad.onnx");
     if !vad_path.is_file() {
+        progress("Downloading Silero VAD model…");
         download_file(SILERO_VAD_URL, &vad_path)?;
     } else {
         eprintln!("Silero VAD already present: {}", vad_path.display());
@@ -170,7 +181,9 @@ pub fn setup_models(whisper_override: Option<&Path>) -> Result<ModelBundle> {
     let kokoro_dir = root.join(KOKORO_DIR_NAME);
     if find_kokoro_in(&kokoro_dir).is_none() {
         let archive = root.join(format!("{KOKORO_DIR_NAME}.tar.bz2"));
+        progress("Downloading Kokoro-82M TTS model (first-run setup)…");
         download_file(KOKORO_URL, &archive)?;
+        progress("Extracting Kokoro-82M TTS model…");
         eprintln!("Extracting Kokoro TTS -> {}", root.display());
         let status = Command::new("tar")
             .args(["-xjf"])
@@ -189,6 +202,7 @@ pub fn setup_models(whisper_override: Option<&Path>) -> Result<ModelBundle> {
 
     if find_whisper_model(whisper_override, &root).is_none() {
         let whisper_path = root.join(WHISPER_DEFAULT_NAME);
+        progress("Downloading Whisper small-q5_1 STT model (first-run setup)…");
         download_file(WHISPER_DEFAULT_URL, &whisper_path)?;
     } else {
         eprintln!("Whisper model already present.");

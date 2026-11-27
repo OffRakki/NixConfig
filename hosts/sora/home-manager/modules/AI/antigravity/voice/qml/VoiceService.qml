@@ -49,6 +49,7 @@ Singleton {
         case "transcribing": return "STT"
         case "thinking": return "THINKING"
         case "speaking": return "SPEAKING"
+        case "error": return "ERROR"
         case "muted": return "MUTED"
         default: return status.toUpperCase()
         }
@@ -93,8 +94,18 @@ Singleton {
         sendCommand({ cmd: "submit_prompt", text: trimmed })
     }
 
+    property string lastStderr: ""
+
     function toggleMute(): void {
         sendCommand({ cmd: "toggle_mute" })
+    }
+
+    function restartEngine(): void {
+        if (engineProc.running || quitting) return
+        root.status = "starting"
+        root.notice = "Restarting local voice engine…"
+        root.lastStderr = ""
+        engineProc.running = true
     }
 
     function toggleDuplex(): void {
@@ -231,8 +242,11 @@ Singleton {
         stderr: SplitParser {
             onRead: data => {
                 const trimmed = data.trim()
-                if (trimmed.length > 0 && root.status === "starting")
-                    root.notice = trimmed
+                if (trimmed.length > 0) {
+                    root.lastStderr = trimmed
+                    if (root.status === "starting")
+                        root.notice = trimmed
+                }
             }
         }
 
@@ -240,8 +254,13 @@ Singleton {
             if (root.quitting || exitCode === 0) {
                 Qt.quit()
             } else {
-                root.status = "muted"
-                root.notice = "Voice engine exited (code " + exitCode + ")"
+                root.status = "error"
+                const detail = root.lastStderr.length > 0 ? root.lastStderr : root.notice
+                if (detail.length > 0 && detail !== "Starting local voice engine…" && detail !== "Restarting local voice engine…") {
+                    root.notice = detail
+                } else {
+                    root.notice = "Voice engine exited (code " + exitCode + ") · click ERROR to retry"
+                }
             }
         }
     }

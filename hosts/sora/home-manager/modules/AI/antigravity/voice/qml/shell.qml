@@ -88,6 +88,8 @@ ShellRoot {
         }
 
         readonly property string compactSubtitle: {
+            if (VoiceService.status === "error")
+                return VoiceService.notice.length > 0 ? VoiceService.notice : "Voice engine stopped · click ERROR to retry"
             if (VoiceService.activeTool.length > 0 && VoiceService.status === "thinking")
                 return "⚙ " + VoiceService.activeTool
             if (VoiceService.notice.length > 0 && (VoiceService.status === "starting" || VoiceService.captionText.length === 0))
@@ -230,7 +232,9 @@ ShellRoot {
                                 hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: {
-                                    if (VoiceService.status === "speaking")
+                                    if (VoiceService.status === "error")
+                                        VoiceService.restartEngine()
+                                    else if (VoiceService.status === "speaking")
                                         VoiceService.stopSpeaking()
                                     else
                                         VoiceService.toggleMute()

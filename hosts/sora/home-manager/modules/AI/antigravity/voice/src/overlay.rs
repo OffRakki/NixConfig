@@ -295,7 +295,20 @@ pub fn run_overlay_cli(
 
     let self_bin = env::current_exe()
         .ok()
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(|exe| {
+            // Nix `wrapProgram` renames `agy-voice` -> `.agy-voice-wrapped`; prefer the outer wrapper
+            // so child `--engine` runs always inherit wrapped PATH tools (`curl`, `whisper-server`, `pw-cat`).
+            if let Some(name) = exe.file_name().and_then(|s| s.to_str())
+                && let Some(stripped) = name.strip_prefix('.').and_then(|s| s.strip_suffix("-wrapped"))
+                && let Some(parent) = exe.parent()
+            {
+                let wrapper = parent.join(stripped);
+                if wrapper.is_file() {
+                    return wrapper.to_string_lossy().into_owned();
+                }
+            }
+            exe.to_string_lossy().into_owned()
+        })
         .unwrap_or_else(|| "agy-voice".to_string());
     let encoded_args = serde_json::to_string(engine_args)?;
 
