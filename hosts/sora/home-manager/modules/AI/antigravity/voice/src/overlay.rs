@@ -1,7 +1,7 @@
 //! Quickshell Wayland overlay lifecycle manager and headless JSON-lines engine
 //! for `agy-voice`.
 
-use crate::acp::{AcpEvent, BackendConfigState, SelectOption};
+use crate::acp::{AcpEvent, BackendConfigState, HistoryRole, SelectOption, SessionSummary};
 use crate::speech::SentenceStream;
 use crate::tui::{AgentStatus, AppState, MicMode, ModalState, Role, RouterBackend};
 use crate::{AppEvent, TtsCommand, VoiceRuntime, idle_status, submit_prompt};
@@ -356,6 +356,9 @@ pub enum EngineCommand {
     SetThinking { level: String },
     CycleModel,
     CycleThinking,
+    RefreshSessions,
+    ResumeSession { id: String },
+    ToggleFavorite { id: String },
     PttToggle,
     PttPress,
     PttRelease,
@@ -399,6 +402,12 @@ enum UiEvent<'a> {
         thinking_label: &'a str,
         thinking_levels: &'a [SelectOption],
     },
+    Sessions {
+        active_id: &'a str,
+        title: &'a str,
+        sessions: &'a [SessionSummary],
+    },
+    TranscriptReset,
     Rms {
         level: f32,
     },
@@ -535,6 +544,17 @@ fn emit_config(out: &mut impl Write, cfg: &BackendConfigState) {
             thinking_id: &cfg.thinking_id,
             thinking_label: &cfg.thinking_label,
             thinking_levels: &cfg.available_thinking,
+        },
+    );
+}
+
+fn emit_sessions(out: &mut impl Write, router: &crate::BackendRouter) {
+    emit_json(
+        out,
+        &UiEvent::Sessions {
+            active_id: router.active_session_id(),
+            title: router.active_session_title(),
+            sessions: router.active_sessions(),
         },
     );
 }
@@ -696,6 +716,7 @@ pub fn run_engine(mut rt: VoiceRuntime, max_spoken_chars: usize) -> Result<()> {
         let mut out = io::stdout().lock();
         let cfg = rt.router.active_config();
         emit_config(&mut out, cfg);
+        emit_sessions(&mut out, &rt.router);
         emit_state(&mut out, &state, cfg, "");
     }
 
@@ -810,6 +831,8 @@ pub fn run_engine(mut rt: VoiceRuntime, max_spoken_chars: usize) -> Result<()> {
                                 let cfg = rt.router.active_config().clone();
                                 state.model_label = rt.router.active_model_label();
                                 state.thinking_label = cfg.thinking_label.clone();
+                                state.session_title =
+                                    rt.router.active_session_title().to_string();
                                 let (used, size) = rt.router.active_usage();
                                 state.tokens_used = used;
                                 state.tokens_limit = size;
@@ -822,6 +845,7 @@ pub fn run_engine(mut rt: VoiceRuntime, max_spoken_chars: usize) -> Result<()> {
                                 if !cfg.available_models.is_empty() || !cfg.model_id.is_empty() {
                                     emit_config(&mut out, &cfg);
                                 }
+                                emit_sessions(&mut out, &rt.router);
                             }
                             Err(e) => {
                                 state.notice =
@@ -902,6 +926,32 @@ pub fn run_engine(mut rt: VoiceRuntime, max_spoken_chars: usize) -> Result<()> {
                         }
                     }
                     dirty_state = true;
+                }
+                EngineCommand::RefreshSessions => {
+                    let _ = rt.router.refresh_sessions();
+                    emit_sessions(&mut out, &rt.router);
+                }
+                EngineCommand::ResumeSession { id } => {
+                    if turn_active {
+                        let _ = rt.router.cancel();
+                        turn_active = false;
+                        active_tools.clear();
+                    }
+                    rt.tts_cancel.store(true, Ordering::Relaxed);
+                    sentences.clear();
+                    match rt.router.resume_session(&id) {
+                        Ok(()) => {
+                            state.notice = None;
+                        }
+                        Err(e) => {
+                            state.notice = Some(format!("Failed to load session: {e}"));
+                            dirty_state = true;
+                        }
+                    }
+                }
+                EngineCommand::ToggleFavorite { id } => {
+                    rt.router.toggle_favorite(&id);
+                    emit_sessions(&mut out, &rt.router);
                 }
                 EngineCommand::PttToggle => {
                     ptt_hold = None;
@@ -1165,6 +1215,57 @@ pub fn run_engine(mut rt: VoiceRuntime, max_spoken_chars: usize) -> Result<()> {
                     }
                     rt.router.record_config(source, cfg);
                 }
+                AcpEvent::SessionsList(list) => {
+                    rt.router.record_sessions(source, list);
+                    if source == state.router {
+                        state.session_title = rt.router.active_session_title().to_string();
+                        emit_sessions(&mut out, &rt.router);
+                        dirty_state = true;
+                    }
+                }
+                AcpEvent::SessionSwitched { session_id, title } => {
+                    let resolved =
+                        rt.router.record_session_switched(source, session_id, title);
+                    if source == state.router {
+                        rt.tts_cancel.store(true, Ordering::Relaxed);
+                        sentences.clear();
+                        turn_active = false;
+                        active_tools.clear();
+                        state.entries.clear();
+                        state.streaming_assistant = None;
+                        state.tokens_used = 0;
+                        state.session_title = resolved;
+                        state.notice = None;
+                        state.status = idle_status(&state);
+                        emit_json(&mut out, &UiEvent::TranscriptReset);
+                        emit_sessions(&mut out, &rt.router);
+                        dirty_state = true;
+                    }
+                }
+                AcpEvent::HistoryMessage {
+                    role,
+                    text,
+                    merge_prev,
+                } => {
+                    if source == state.router {
+                        let mapped = match role {
+                            HistoryRole::User => Role::User,
+                            HistoryRole::Assistant => Role::Assistant,
+                        };
+                        let idx = state.push_history(mapped, text, merge_prev);
+                        emit_entry(&mut out, &state, idx);
+                        if let Some(entry) = state.entries.get(idx) {
+                            emit_json(
+                                &mut out,
+                                &UiEvent::Caption {
+                                    role: role_slug(entry.role),
+                                    text: clean_caption_snippet(&entry.text, 165, false),
+                                    streaming: false,
+                                },
+                            );
+                        }
+                    }
+                }
                 AcpEvent::TextDelta(delta) => {
                     if source == state.router {
                         state.append_assistant_delta(&delta);
@@ -1234,8 +1335,10 @@ pub fn run_engine(mut rt: VoiceRuntime, max_spoken_chars: usize) -> Result<()> {
                     }
                 }
                 AcpEvent::Title(title) => {
+                    rt.router.record_session_title(source, title.clone());
                     if source == state.router {
                         state.session_title = title;
+                        emit_sessions(&mut out, &rt.router);
                         dirty_state = true;
                     }
                 }

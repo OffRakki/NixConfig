@@ -44,6 +44,22 @@ pub struct PermissionRequest {
     pub options: Vec<PermissionOption>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryRole {
+    User,
+    Assistant,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct SessionSummary {
+    pub id: String,
+    pub title: String,
+    pub cwd: String,
+    pub updated_at: String,
+    pub favorite: bool,
+    pub is_automated: bool,
+}
+
 #[derive(Clone, Debug)]
 pub enum AcpEvent {
     Ready {
@@ -51,6 +67,16 @@ pub enum AcpEvent {
         model_label: Option<String>,
     },
     ConfigUpdate(BackendConfigState),
+    SessionsList(Vec<SessionSummary>),
+    SessionSwitched {
+        session_id: String,
+        title: Option<String>,
+    },
+    HistoryMessage {
+        role: HistoryRole,
+        text: String,
+        merge_prev: bool,
+    },
     TextDelta(String),
     Thinking,
     ToolCall {
@@ -72,12 +98,21 @@ pub enum AcpEvent {
     Disconnected,
 }
 
+struct ReplayState {
+    rpc_id: u64,
+    is_new_session: bool,
+    merge_assistant: bool,
+}
+
 pub struct AcpClient {
     child: Mutex<Child>,
-    stdin: Mutex<ChildStdin>,
-    session_id: String,
-    next_id: AtomicU64,
+    stdin: Arc<Mutex<ChildStdin>>,
+    cwd_str: String,
+    session_id: Arc<Mutex<String>>,
+    next_id: Arc<AtomicU64>,
     active_prompt_id: Arc<Mutex<Option<u64>>>,
+    replay_state: Arc<Mutex<Option<ReplayState>>>,
+    events_tx: mpsc::Sender<AcpEvent>,
 }
 
 impl AcpClient {
@@ -270,12 +305,43 @@ impl AcpClient {
             session_id: session_id.clone(),
             model_label: ready_label,
         });
+        let _ = events_tx.send(AcpEvent::SessionSwitched {
+            session_id: session_id.clone(),
+            title: Some("New voice session".to_string()),
+        });
         if !config_state.available_models.is_empty() || !config_state.model_label.is_empty() {
             let _ = events_tx.send(AcpEvent::ConfigUpdate(config_state));
         }
 
+        // Request initial `/resume` session catalog asynchronously.
+        let list_id = next_id;
+        next_id += 1;
+        let _ = write_json_line(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": list_id,
+                "method": "session/list",
+                "params": {
+                    "cwd": cwd_str
+                }
+            }),
+        );
+
+        let shared_stdin = Arc::new(Mutex::new(stdin));
+        let shared_session_id = Arc::new(Mutex::new(session_id));
+        let shared_next_id = Arc::new(AtomicU64::new(next_id));
         let active_prompt_id = Arc::new(Mutex::new(None));
+        let replay_state = Arc::new(Mutex::new(None));
+        let cwd_owned = cwd_str.to_string();
+
+        let reader_stdin = Arc::clone(&shared_stdin);
+        let reader_session_id = Arc::clone(&shared_session_id);
+        let reader_next_id = Arc::clone(&shared_next_id);
         let active_prompt_reader = Arc::clone(&active_prompt_id);
+        let reader_replay = Arc::clone(&replay_state);
+        let reader_cwd = cwd_owned.clone();
+        let reader_events_tx = events_tx.clone();
 
         thread::spawn(move || {
             let mut line = String::new();
@@ -283,7 +349,7 @@ impl AcpClient {
                 line.clear();
                 match reader.read_line(&mut line) {
                     Ok(0) => {
-                        let _ = events_tx.send(AcpEvent::Disconnected);
+                        let _ = reader_events_tx.send(AcpEvent::Disconnected);
                         break;
                     }
                     Ok(_) => {
@@ -293,17 +359,25 @@ impl AcpClient {
                         }
                         match serde_json::from_str::<Value>(trimmed) {
                             Ok(msg) => {
-                                handle_incoming_message(&msg, &active_prompt_reader, &events_tx);
+                                handle_incoming_message(
+                                    &msg,
+                                    &reader_session_id,
+                                    &active_prompt_reader,
+                                    &reader_replay,
+                                    Some((&reader_stdin, &reader_next_id, reader_cwd.as_str())),
+                                    &reader_events_tx,
+                                );
                             }
                             Err(e) => {
-                                let _ = events_tx
+                                let _ = reader_events_tx
                                     .send(AcpEvent::Error(format!("ACP JSON parse error: {e}")));
                             }
                         }
                     }
                     Err(e) => {
-                        let _ = events_tx.send(AcpEvent::Error(format!("ACP read error: {e}")));
-                        let _ = events_tx.send(AcpEvent::Disconnected);
+                        let _ =
+                            reader_events_tx.send(AcpEvent::Error(format!("ACP read error: {e}")));
+                        let _ = reader_events_tx.send(AcpEvent::Disconnected);
                         break;
                     }
                 }
@@ -312,11 +386,102 @@ impl AcpClient {
 
         Ok(Self {
             child: Mutex::new(child),
-            stdin: Mutex::new(stdin),
-            session_id,
-            next_id: AtomicU64::new(next_id),
+            stdin: shared_stdin,
+            cwd_str: cwd_owned,
+            session_id: shared_session_id,
+            next_id: shared_next_id,
             active_prompt_id,
+            replay_state,
+            events_tx,
         })
+    }
+
+    pub fn active_session_id(&self) -> String {
+        self.session_id.lock().unwrap().clone()
+    }
+
+    pub fn refresh_sessions(&self) -> Result<()> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/list",
+            "params": {
+                "cwd": self.cwd_str
+            }
+        });
+        let mut stdin = self.stdin.lock().unwrap();
+        write_json_line(&mut stdin, &payload)
+    }
+
+    pub fn resume_session(&self, target_session_id: &str) -> Result<()> {
+        let trimmed = target_session_id.trim();
+        if trimmed.is_empty() {
+            bail!("empty session ID");
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        {
+            *self.active_prompt_id.lock().unwrap() = None;
+            *self.session_id.lock().unwrap() = trimmed.to_string();
+            *self.replay_state.lock().unwrap() = Some(ReplayState {
+                rpc_id: id,
+                is_new_session: false,
+                merge_assistant: false,
+            });
+        }
+        let _ = self.events_tx.send(AcpEvent::SessionSwitched {
+            session_id: trimmed.to_string(),
+            title: None,
+        });
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/load",
+            "params": {
+                "sessionId": trimmed,
+                "cwd": self.cwd_str,
+                "mcpServers": [],
+                "_meta": {
+                    "antigravity": {
+                        "systemPrompt": {
+                            "append": VOICE_SYSTEM_APPEND
+                        }
+                    }
+                }
+            }
+        });
+        let mut stdin = self.stdin.lock().unwrap();
+        write_json_line(&mut stdin, &payload)
+    }
+
+    pub fn new_session(&self) -> Result<()> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        {
+            *self.active_prompt_id.lock().unwrap() = None;
+            *self.replay_state.lock().unwrap() = Some(ReplayState {
+                rpc_id: id,
+                is_new_session: true,
+                merge_assistant: false,
+            });
+        }
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/new",
+            "params": {
+                "cwd": self.cwd_str,
+                "mcpServers": [],
+                "_meta": {
+                    "antigravity": {
+                        "systemPrompt": {
+                            "append": VOICE_SYSTEM_APPEND
+                        }
+                    }
+                }
+            }
+        });
+        let mut stdin = self.stdin.lock().unwrap();
+        write_json_line(&mut stdin, &payload)
     }
 
     pub fn send_prompt(&self, text: &str) -> Result<()> {
@@ -325,12 +490,13 @@ impl AcpClient {
             let mut active = self.active_prompt_id.lock().unwrap();
             *active = Some(id);
         }
+        let sid = self.active_session_id();
         let payload = json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": "session/prompt",
             "params": {
-                "sessionId": self.session_id,
+                "sessionId": sid,
                 "prompt": [
                     {
                         "type": "text",
@@ -345,12 +511,13 @@ impl AcpClient {
 
     pub fn set_model(&self, model_id: &str) -> Result<()> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let sid = self.active_session_id();
         let payload = json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": "session/set_config_option",
             "params": {
-                "sessionId": self.session_id,
+                "sessionId": sid,
                 "configId": "model",
                 "value": model_id
             }
@@ -361,12 +528,13 @@ impl AcpClient {
 
     pub fn set_thinking(&self, level: &str) -> Result<()> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let sid = self.active_session_id();
         let payload = json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": "session/set_config_option",
             "params": {
-                "sessionId": self.session_id,
+                "sessionId": sid,
                 "configId": "thought_level",
                 "value": level
             }
@@ -376,11 +544,12 @@ impl AcpClient {
     }
 
     pub fn cancel(&self) -> Result<()> {
+        let sid = self.active_session_id();
         let payload = json!({
             "jsonrpc": "2.0",
             "method": "session/cancel",
             "params": {
-                "sessionId": self.session_id
+                "sessionId": sid
             }
         });
         let mut stdin = self.stdin.lock().unwrap();
@@ -529,17 +698,82 @@ fn read_response_for_id(
     }
 }
 
+pub fn is_automated_session_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    trimmed.starts_with("You are running a READ-ONLY proactive background pulse")
+        || trimmed.starts_with("Reply with exactly OK")
+}
+
+fn parse_sessions_list_result(res: &Value) -> Option<Vec<SessionSummary>> {
+    let arr = res.get("sessions")?.as_array()?;
+    let mut list: Vec<SessionSummary> = arr
+        .iter()
+        .filter_map(|item| {
+            let id = item.get("sessionId")?.as_str()?.trim().to_string();
+            if id.is_empty() {
+                return None;
+            }
+            let raw_title = item
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let title = if raw_title.is_empty() {
+                format!("Session {}", &id[..id.len().min(8)])
+            } else {
+                raw_title.to_string()
+            };
+            let cwd = item
+                .get("cwd")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let updated_at = item
+                .get("updatedAt")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let is_automated = is_automated_session_title(&title);
+            Some(SessionSummary {
+                id,
+                title,
+                cwd,
+                updated_at,
+                favorite: false,
+                is_automated,
+            })
+        })
+        .collect();
+    list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    Some(list)
+}
+
 fn handle_incoming_message(
     msg: &Value,
+    active_session_id: &Arc<Mutex<String>>,
     active_prompt_id: &Arc<Mutex<Option<u64>>>,
+    replay_state: &Arc<Mutex<Option<ReplayState>>>,
+    refresh_ctx: Option<(&Mutex<ChildStdin>, &AtomicU64, &str)>,
     tx: &mpsc::Sender<AcpEvent>,
 ) {
     // 1. Server-initiated request or notification (`method` field present)
     if let Some(method) = msg.get("method").and_then(Value::as_str) {
         match method {
             "session/update" => {
+                if let Some(notif_sid) = msg.pointer("/params/sessionId").and_then(Value::as_str) {
+                    let cur_sid = active_session_id.lock().unwrap();
+                    if !cur_sid.is_empty() && notif_sid != cur_sid.as_str() {
+                        return;
+                    }
+                }
                 if let Some(update) = msg.pointer("/params/update") {
-                    parse_session_update(update, tx);
+                    let mut rep_guard = replay_state.lock().unwrap();
+                    if let Some(rep) = rep_guard.as_mut() {
+                        parse_replay_session_update(update, rep, tx);
+                    } else {
+                        drop(rep_guard);
+                        parse_session_update(update, tx);
+                    }
                 }
             }
             "session/request_permission" => {
@@ -552,8 +786,56 @@ fn handle_incoming_message(
         return;
     }
 
-    // 2. Response to our JSON-RPC requests (`session/prompt`, `session/set_config_option`, etc.)
+    // 2. Response to our JSON-RPC requests (`session/prompt`, `session/load`, `session/list`, etc.)
     if let Some(resp_id) = msg.get("id").and_then(Value::as_u64) {
+        let completed_replay = {
+            let mut rep_guard = replay_state.lock().unwrap();
+            if rep_guard.as_ref().map(|r| r.rpc_id) == Some(resp_id) {
+                rep_guard.take()
+            } else {
+                None
+            }
+        };
+
+        if let Some(rep) = completed_replay {
+            if let Some(err) = msg.get("error") {
+                let err_msg = err
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| err.to_string());
+                let _ = tx.send(AcpEvent::Error(err_msg));
+            } else if let Some(res) = msg.get("result") {
+                if let Some(sid) = res.get("sessionId").and_then(Value::as_str) {
+                    *active_session_id.lock().unwrap() = sid.to_string();
+                    if rep.is_new_session {
+                        let _ = tx.send(AcpEvent::SessionSwitched {
+                            session_id: sid.to_string(),
+                            title: Some("New voice session".to_string()),
+                        });
+                    }
+                }
+                if let Some(cfg) = parse_config_options_container(res) {
+                    let _ = tx.send(AcpEvent::ConfigUpdate(cfg));
+                }
+                if let Some((stdin_mtx, next_id, cwd_str)) = refresh_ctx
+                    && let Ok(mut w) = stdin_mtx.lock()
+                {
+                    let list_id = next_id.fetch_add(1, Ordering::Relaxed);
+                    let _ = write_json_line(
+                        &mut w,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": list_id,
+                            "method": "session/list",
+                            "params": { "cwd": cwd_str }
+                        }),
+                    );
+                }
+            }
+            return;
+        }
+
         let is_prompt = {
             let mut active = active_prompt_id.lock().unwrap();
             if *active == Some(resp_id) {
@@ -592,11 +874,57 @@ fn handle_incoming_message(
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| err.to_string());
             let _ = tx.send(AcpEvent::Error(err_msg));
-        } else if let Some(res) = msg.get("result")
-            && let Some(cfg) = parse_config_options_container(res)
-        {
-            let _ = tx.send(AcpEvent::ConfigUpdate(cfg));
+        } else if let Some(res) = msg.get("result") {
+            if let Some(sessions) = parse_sessions_list_result(res) {
+                let _ = tx.send(AcpEvent::SessionsList(sessions));
+            } else if let Some(cfg) = parse_config_options_container(res) {
+                let _ = tx.send(AcpEvent::ConfigUpdate(cfg));
+            }
         }
+    }
+}
+
+fn parse_replay_session_update(
+    update: &Value,
+    rep: &mut ReplayState,
+    tx: &mpsc::Sender<AcpEvent>,
+) {
+    let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str) else {
+        return;
+    };
+    match kind {
+        "user_message_chunk" => {
+            rep.merge_assistant = false;
+            if let Some(text) = update.pointer("/content/text").and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                let _ = tx.send(AcpEvent::HistoryMessage {
+                    role: HistoryRole::User,
+                    text: text.to_string(),
+                    merge_prev: false,
+                });
+            }
+        }
+        "agent_message_chunk" => {
+            if let Some(text) = update.pointer("/content/text").and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                let merge_prev = rep.merge_assistant;
+                rep.merge_assistant = true;
+                let _ = tx.send(AcpEvent::HistoryMessage {
+                    role: HistoryRole::Assistant,
+                    text: text.to_string(),
+                    merge_prev,
+                });
+            }
+        }
+        "tool_call" | "tool_call_update" | "agent_thought_chunk" => {
+            rep.merge_assistant = false;
+        }
+        "usage_update" | "session_info_update" | "config_option_update" => {
+            parse_session_update(update, tx);
+        }
+        _ => {}
     }
 }
 
@@ -706,7 +1034,9 @@ mod tests {
     #[test]
     fn parses_agent_message_chunk() {
         let (tx, rx) = mpsc::channel();
+        let sid = Arc::new(Mutex::new("abc".to_string()));
         let active = Arc::new(Mutex::new(Some(3)));
+        let replay = Arc::new(Mutex::new(None));
         let msg = json!({
             "jsonrpc": "2.0",
             "method": "session/update",
@@ -718,10 +1048,70 @@ mod tests {
                 }
             }
         });
-        handle_incoming_message(&msg, &active, &tx);
+        handle_incoming_message(&msg, &sid, &active, &replay, None, &tx);
         match rx.try_recv().unwrap() {
             AcpEvent::TextDelta(t) => assert_eq!(t, "pong"),
             other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_sessions_list_and_suppresses_tts_on_replay() {
+        let list_payload = json!({
+            "sessions": [
+                {
+                    "sessionId": "s1",
+                    "title": "You are running a READ-ONLY proactive background pulse for Lucky on Telegram.",
+                    "cwd": "/home/rakki",
+                    "updatedAt": "2026-11-27T20:00:00Z"
+                },
+                {
+                    "sessionId": "s2",
+                    "title": "Install Polyfrost OneClient",
+                    "cwd": "/home/rakki/Projects/NixConfig",
+                    "updatedAt": "2026-11-27T21:00:00Z"
+                }
+            ]
+        });
+        let sessions = parse_sessions_list_result(&list_payload).unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].id, "s2");
+        assert!(!sessions[0].is_automated);
+        assert_eq!(sessions[1].id, "s1");
+        assert!(sessions[1].is_automated);
+
+        let (tx, rx) = mpsc::channel();
+        let sid = Arc::new(Mutex::new("s2".to_string()));
+        let active = Arc::new(Mutex::new(None));
+        let replay = Arc::new(Mutex::new(Some(ReplayState {
+            rpc_id: 7,
+            is_new_session: false,
+            merge_assistant: false,
+        })));
+
+        let chunk = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s2",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Historical reply" }
+                }
+            }
+        });
+        handle_incoming_message(&chunk, &sid, &active, &replay, None, &tx);
+        match rx.try_recv().unwrap() {
+            AcpEvent::HistoryMessage {
+                role,
+                text,
+                merge_prev,
+            } => {
+                assert_eq!(role, HistoryRole::Assistant);
+                assert_eq!(text, "Historical reply");
+                assert!(!merge_prev);
+            }
+            other => panic!("expected HistoryMessage, got {other:?}"),
         }
     }
 

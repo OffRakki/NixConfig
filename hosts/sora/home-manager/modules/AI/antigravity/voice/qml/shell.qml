@@ -63,8 +63,8 @@ ShellRoot {
         }
         margins.bottom: 44
 
-        implicitWidth: 800
-        implicitHeight: 740
+        implicitWidth: 820
+        implicitHeight: 760
 
         focusable: VoiceService.focusNeeded
         WlrLayershell.layer: WlrLayer.Overlay
@@ -125,7 +125,7 @@ ShellRoot {
 
         Column {
             id: hudStack
-            width: VoiceService.drawerOpen || VoiceService.modalActive || VoiceService.pickerMode.length > 0 ? 760 : 720
+            width: VoiceService.drawerOpen || VoiceService.modalActive || VoiceService.pickerMode.length > 0 || VoiceService.sessionPickerOpen ? 790 : 780
             anchors.bottom: parent.bottom
             anchors.horizontalCenter: parent.horizontalCenter
             spacing: 6
@@ -136,6 +136,11 @@ ShellRoot {
 
             // Floating Permission / Question modal (visible even when drawer is collapsed)
             ModalCard {
+                width: parent.width
+            }
+
+            // Searchable `/resume` Session Picker arrow menu (★ Favorites + Last 5)
+            SessionPicker {
                 width: parent.width
             }
 
@@ -357,6 +362,52 @@ ShellRoot {
                             }
                         }
 
+                        // `/resume` Session Arrow Menu Button (left-click: picker, right-click: ★ fav active)
+                        Rectangle {
+                            implicitWidth: Math.min(compactSessionText.implicitWidth + 16, 128)
+                            implicitHeight: 24
+                            color: VoiceService.sessionPickerOpen || compactSessionMouse.containsMouse
+                                ? ThemeService.withAlpha(ThemeService.accent, 0.22)
+                                : ThemeService.withAlpha(ThemeService.panelAlt, 0.65)
+                            border.width: 1
+                            border.color: VoiceService.sessionPickerOpen
+                                ? ThemeService.accent
+                                : ThemeService.withAlpha(
+                                    VoiceService.activeSessionFavorited ? ThemeService.orange : ThemeService.accent,
+                                    0.48
+                                )
+
+                            Text {
+                                id: compactSessionText
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.verticalCenter: parent.verticalCenter
+                                anchors.leftMargin: 6
+                                anchors.rightMargin: 6
+                                horizontalAlignment: Text.AlignHCenter
+                                text: (VoiceService.activeSessionFavorited ? "★ " : "") + VoiceService.compactSessionLabel + " ▾"
+                                color: VoiceService.activeSessionFavorited ? ThemeService.orange : ThemeService.text
+                                font.family: ThemeService.fontFamily
+                                font.pixelSize: 10
+                                font.weight: Font.DemiBold
+                                elide: Text.ElideRight
+                            }
+
+                            MouseArea {
+                                id: compactSessionMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: mouse => {
+                                    if (mouse.button === Qt.RightButton && VoiceService.activeSessionId.length > 0)
+                                        VoiceService.toggleFavorite(VoiceService.activeSessionId)
+                                    else
+                                        VoiceService.toggleSessionPicker()
+                                }
+                            }
+                        }
+
                         // Model Selector Button (left-click: open picker, right-click: cycle)
                         Rectangle {
                             implicitWidth: Math.min(compactModelText.implicitWidth + 18, 138)
@@ -573,14 +624,90 @@ ShellRoot {
                             font.weight: Font.Bold
                         }
 
-                        Text {
+                        // Clickable `/resume` Session Selector + ★ Favorite Star in Drawer Header
+                        RowLayout {
                             Layout.fillWidth: true
-                            text: VoiceService.sessionTitle
-                            color: ThemeService.text
-                            font.family: ThemeService.fontFamily
-                            font.pixelSize: 12
-                            font.weight: Font.DemiBold
-                            elide: Text.ElideRight
+                            spacing: 4
+
+                            Rectangle {
+                                Layout.fillWidth: true
+                                Layout.maximumWidth: Math.min(drawerSessionRow.implicitWidth + 16, 300)
+                                implicitHeight: 22
+                                color: VoiceService.sessionPickerOpen || drawerSessionMouse.containsMouse
+                                    ? ThemeService.withAlpha(ThemeService.accent, 0.22)
+                                    : ThemeService.withAlpha(ThemeService.panelAlt, 0.72)
+                                border.width: 1
+                                border.color: VoiceService.sessionPickerOpen
+                                    ? ThemeService.accent
+                                    : ThemeService.withAlpha(ThemeService.dim, 0.48)
+
+                                RowLayout {
+                                    id: drawerSessionRow
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 7
+                                    anchors.rightMargin: 7
+                                    spacing: 5
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: VoiceService.sessionTitle
+                                        color: ThemeService.text
+                                        font.family: ThemeService.fontFamily
+                                        font.pixelSize: 11
+                                        font.weight: Font.DemiBold
+                                        elide: Text.ElideRight
+                                    }
+
+                                    Text {
+                                        text: "▾"
+                                        color: ThemeService.accent
+                                        font.family: ThemeService.monoFamily
+                                        font.pixelSize: 10
+                                        font.weight: Font.Bold
+                                    }
+                                }
+
+                                MouseArea {
+                                    id: drawerSessionMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: VoiceService.toggleSessionPicker()
+                                }
+                            }
+
+                            Rectangle {
+                                visible: VoiceService.activeSessionId.length > 0
+                                implicitWidth: 22
+                                implicitHeight: 22
+                                color: drawerFavMouse.containsMouse
+                                    ? ThemeService.withAlpha(ThemeService.orange, 0.22)
+                                    : ThemeService.withAlpha(ThemeService.panelAlt, 0.65)
+                                border.width: 1
+                                border.color: VoiceService.activeSessionFavorited
+                                    ? ThemeService.withAlpha(ThemeService.orange, 0.65)
+                                    : ThemeService.withAlpha(ThemeService.dim, 0.40)
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: VoiceService.activeSessionFavorited ? "★" : "☆"
+                                    color: VoiceService.activeSessionFavorited || drawerFavMouse.containsMouse
+                                        ? ThemeService.orange
+                                        : ThemeService.dim
+                                    font.family: ThemeService.monoFamily
+                                    font.pixelSize: 12
+                                }
+
+                                MouseArea {
+                                    id: drawerFavMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: VoiceService.toggleFavorite(VoiceService.activeSessionId)
+                                }
+                            }
+
+                            Item { Layout.fillWidth: true }
                         }
 
                         Text {

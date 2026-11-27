@@ -14,7 +14,9 @@ Singleton {
     property bool pttActive: false
     property bool duplex: true
     property real rms: 0.0
+    property string activeSessionId: ""
     property string sessionTitle: "Antigravity Voice"
+    property var availableSessions: []
     property string modelId: ""
     property string modelLabel: "agy acp"
     property string thinkingId: ""
@@ -37,6 +39,10 @@ Singleton {
     property string pickerFilter: ""
     property int pickerSelected: 0
 
+    property bool sessionPickerOpen: false
+    property string sessionFilter: ""
+    property int sessionSelected: 0
+
     property bool modalActive: false
     property string modalTitle: ""
     property string modalKind: ""
@@ -46,9 +52,22 @@ Singleton {
 
     property bool quitting: false
 
-    readonly property bool focusNeeded: modalActive || pickerMode.length > 0 || (drawerOpen && typingFocused)
+    readonly property bool focusNeeded: modalActive || pickerMode.length > 0 || sessionPickerOpen || (drawerOpen && typingFocused)
     readonly property bool busyOrSpeaking: status === "thinking" || status === "speaking" || status === "recording_ptt"
     readonly property bool hasThinkingOptions: availableThinking && availableThinking.length > 0
+    readonly property bool activeSessionFavorited: {
+        if (!activeSessionId || !availableSessions) return false
+        for (let i = 0; i < availableSessions.length; i++) {
+            if (availableSessions[i].id === activeSessionId)
+                return !!availableSessions[i].favorite
+        }
+        return false
+    }
+    readonly property string compactSessionLabel: {
+        if (!sessionTitle || sessionTitle === "Antigravity Voice" || sessionTitle === "New voice session" || sessionTitle === "New Pi voice session")
+            return "Resume"
+        return sessionTitle
+    }
 
     readonly property string statusLabel: {
         switch (status) {
@@ -106,6 +125,92 @@ Singleton {
         })
     }
 
+    readonly property var sessionPickerItems: {
+        const all = availableSessions || []
+        const needle = sessionFilter.trim().toLowerCase()
+        const out = []
+
+        if (needle.length === 0) {
+            out.push({
+                kind: "new",
+                id: "__new__",
+                title: "+ New Voice Session",
+                cwd: "",
+                updated_at: "",
+                favorite: false,
+                sectionHeader: ""
+            })
+
+            const favs = all.filter(s => !!s.favorite)
+            for (let i = 0; i < favs.length; i++) {
+                const s = favs[i]
+                out.push({
+                    kind: "session",
+                    id: s.id,
+                    title: s.title,
+                    cwd: s.cwd || "",
+                    updated_at: s.updated_at || "",
+                    favorite: true,
+                    sectionHeader: i === 0 ? "★ FAVORITES" : ""
+                })
+            }
+
+            const recents = all
+                .filter(s => !s.favorite && (!s.is_automated || s.id === activeSessionId))
+                .slice(0, 5)
+            for (let i = 0; i < recents.length; i++) {
+                const s = recents[i]
+                out.push({
+                    kind: "session",
+                    id: s.id,
+                    title: s.title,
+                    cwd: s.cwd || "",
+                    updated_at: s.updated_at || "",
+                    favorite: false,
+                    sectionHeader: i === 0 ? "RECENT (LAST 5)" : ""
+                })
+            }
+            return out
+        }
+
+        if ("new voice session".indexOf(needle) >= 0) {
+            out.push({
+                kind: "new",
+                id: "__new__",
+                title: "+ New Voice Session",
+                cwd: "",
+                updated_at: "",
+                favorite: false,
+                sectionHeader: ""
+            })
+        }
+
+        const matched = all.filter(s => {
+            const t = (s.title || "").toLowerCase()
+            const c = (s.cwd || "").toLowerCase()
+            return t.indexOf(needle) >= 0 || c.indexOf(needle) >= 0
+        })
+        matched.sort((a, b) => {
+            if (!!a.favorite !== !!b.favorite)
+                return a.favorite ? -1 : 1
+            return (b.updated_at || "").localeCompare(a.updated_at || "")
+        })
+        const capped = matched.slice(0, 15)
+        for (let i = 0; i < capped.length; i++) {
+            const s = capped[i]
+            out.push({
+                kind: "session",
+                id: s.id,
+                title: s.title,
+                cwd: s.cwd || "",
+                updated_at: s.updated_at || "",
+                favorite: !!s.favorite,
+                sectionHeader: i === 0 ? "MATCHING SESSIONS" : ""
+            })
+        }
+        return out
+    }
+
     readonly property ListModel transcriptModel: ListModel {
         id: entriesModel
     }
@@ -159,7 +264,50 @@ Singleton {
 
     function switchRouter(): void {
         closePicker()
+        closeSessionPicker()
         sendCommand({ cmd: "switch_router" })
+    }
+
+    function toggleSessionPicker(): void {
+        if (sessionPickerOpen) {
+            closeSessionPicker()
+            return
+        }
+        closePicker()
+        typingFocused = false
+        sessionFilter = ""
+        sessionPickerOpen = true
+        sendCommand({ cmd: "refresh_sessions" })
+        const items = sessionPickerItems
+        let idx = 0
+        for (let i = 0; i < items.length; i++) {
+            if (items[i].id === activeSessionId && activeSessionId.length > 0) {
+                idx = i
+                break
+            }
+        }
+        sessionSelected = idx
+    }
+
+    function closeSessionPicker(): void {
+        sessionPickerOpen = false
+        sessionFilter = ""
+        sessionSelected = 0
+    }
+
+    function refreshSessions(): void {
+        sendCommand({ cmd: "refresh_sessions" })
+    }
+
+    function resumeSession(id: string): void {
+        closeSessionPicker()
+        if (id && id.length > 0)
+            sendCommand({ cmd: "resume_session", id: id })
+    }
+
+    function toggleFavorite(id: string): void {
+        if (id && id.length > 0 && id !== "__new__")
+            sendCommand({ cmd: "toggle_favorite", id: id })
     }
 
     function togglePicker(mode: string): void {
@@ -167,6 +315,7 @@ Singleton {
             closePicker()
             return
         }
+        closeSessionPicker()
         if (mode === "thinking" && !hasThinkingOptions) {
             cycleThinking()
             return
@@ -294,6 +443,18 @@ Singleton {
             root.thinkingLabel = msg.thinking_label || ""
             root.availableThinking = msg.thinking_levels || []
             break
+        case "sessions":
+            root.activeSessionId = msg.active_id || ""
+            if (msg.title && msg.title.length > 0)
+                root.sessionTitle = msg.title
+            root.availableSessions = msg.sessions || []
+            break
+        case "transcript_reset":
+            entriesModel.clear()
+            root.captionRole = ""
+            root.captionText = ""
+            root.captionStreaming = false
+            break
         case "rms":
             root.rms = msg.level || 0.0
             break
@@ -320,8 +481,10 @@ Singleton {
             break
         }
         case "modal":
-            if (msg.active)
+            if (msg.active) {
                 root.closePicker()
+                root.closeSessionPicker()
+            }
             root.modalActive = !!msg.active
             root.modalTitle = msg.title || ""
             root.modalKind = msg.kind || ""

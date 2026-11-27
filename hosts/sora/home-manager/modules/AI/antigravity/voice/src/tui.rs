@@ -145,6 +145,25 @@ impl AppState {
         self.scroll_from_bottom = 0;
     }
 
+    pub fn push_history(&mut self, role: Role, text: String, merge_prev: bool) -> usize {
+        self.streaming_assistant = None;
+        if merge_prev
+            && let Some(last) = self.entries.last_mut()
+            && last.role == role
+        {
+            last.text.push_str(&text);
+            self.scroll_from_bottom = 0;
+            return self.entries.len() - 1;
+        }
+        self.entries.push(TranscriptEntry {
+            role,
+            text,
+            tool_id: None,
+        });
+        self.scroll_from_bottom = 0;
+        self.entries.len() - 1
+    }
+
     pub fn upsert_tool_call(&mut self, id: String, title: String, status: String) {
         let text = format!("{title} [{status}]");
         if !id.is_empty()
@@ -384,7 +403,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     } else if state.typing {
         " Enter send · Esc normal mode · Ctrl+C quit "
     } else {
-        " Space PTT · m mute · v VAD/PTT · d duplex · r router · o model · t/T thinking · s stop · i type · q quit "
+        " Space PTT · m mute · v VAD/PTT · d duplex · r router · l /resume · f ★fav · o model · t/T think · s stop · i type · q quit "
     };
     let footer = Paragraph::new(hint)
         .style(Style::default().fg(Color::DarkGray))

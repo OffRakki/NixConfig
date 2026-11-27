@@ -2,17 +2,19 @@
 //! onto the shared `AcpEvent` stream so `agy-voice` can route between `agy` and `pi`.
 
 use crate::acp::{
-    AcpEvent, BackendConfigState, PermissionOption, PermissionRequest, SelectOption,
-    VOICE_SYSTEM_APPEND,
+    AcpEvent, BackendConfigState, HistoryRole, PermissionOption, PermissionRequest, SelectOption,
+    SessionSummary, VOICE_SYSTEM_APPEND, is_automated_session_title,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const THINKING_ORDER: &[(&str, &str)] = &[
     ("off", "Off"),
@@ -42,6 +44,8 @@ impl PiModelMeta {
 pub struct PiClient {
     child: Mutex<Child>,
     stdin: Arc<Mutex<ChildStdin>>,
+    active_session_id: Arc<Mutex<String>>,
+    events_tx: mpsc::Sender<AcpEvent>,
     next_id: AtomicU64,
 }
 
@@ -116,10 +120,30 @@ impl PiClient {
         let init_data = state_data.unwrap_or(Value::Null);
         let scoped_catalog = filter_and_sort_pi_models(&catalog_models, &enabled_globs);
         let (cfg, init_window) = build_pi_config_state(&init_data, &scoped_catalog);
+        let init_session_file = init_data
+            .get("sessionFile")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let init_session_name = init_data
+            .get("sessionName")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToOwned::to_owned);
 
         let _ = events_tx.send(AcpEvent::Ready {
-            session_id: "pi-rpc".to_string(),
+            session_id: if init_session_file.is_empty() {
+                "pi-rpc".to_string()
+            } else {
+                init_session_file.clone()
+            },
             model_label: (!cfg.model_label.is_empty()).then(|| cfg.model_label.clone()),
+        });
+        let _ = events_tx.send(AcpEvent::SessionSwitched {
+            session_id: init_session_file.clone(),
+            title: Some(
+                init_session_name.unwrap_or_else(|| "New Pi voice session".to_string()),
+            ),
         });
         let _ = events_tx.send(AcpEvent::ConfigUpdate(cfg));
         if init_window > 0 {
@@ -128,16 +152,20 @@ impl PiClient {
                 size: init_window,
             });
         }
+        let _ = events_tx.send(AcpEvent::SessionsList(scan_pi_sessions(&init_session_file)));
 
         let context_window = Arc::new(AtomicU64::new(init_window));
         let last_used_tokens = Arc::new(AtomicU64::new(0));
         let shared_catalog = Arc::new(Mutex::new(scoped_catalog));
         let shared_stdin = Arc::new(Mutex::new(stdin));
+        let shared_session_id = Arc::new(Mutex::new(init_session_file));
 
         let reader_window = Arc::clone(&context_window);
         let reader_used = Arc::clone(&last_used_tokens);
         let reader_catalog = Arc::clone(&shared_catalog);
         let reader_stdin = Arc::clone(&shared_stdin);
+        let reader_session_id = Arc::clone(&shared_session_id);
+        let reader_events_tx = events_tx.clone();
 
         thread::spawn(move || {
             let mut line = String::new();
@@ -145,7 +173,7 @@ impl PiClient {
                 line.clear();
                 match reader.read_line(&mut line) {
                     Ok(0) => {
-                        let _ = events_tx.send(AcpEvent::Disconnected);
+                        let _ = reader_events_tx.send(AcpEvent::Disconnected);
                         break;
                     }
                     Ok(_) => {
@@ -159,18 +187,20 @@ impl PiClient {
                                 &reader_window,
                                 &reader_used,
                                 &reader_catalog,
+                                &reader_session_id,
                                 Some(&reader_stdin),
-                                &events_tx,
+                                &reader_events_tx,
                             ),
                             Err(e) => {
-                                let _ = events_tx
+                                let _ = reader_events_tx
                                     .send(AcpEvent::Error(format!("Pi RPC JSON error: {e}")));
                             }
                         }
                     }
                     Err(e) => {
-                        let _ = events_tx.send(AcpEvent::Error(format!("Pi RPC read error: {e}")));
-                        let _ = events_tx.send(AcpEvent::Disconnected);
+                        let _ = reader_events_tx
+                            .send(AcpEvent::Error(format!("Pi RPC read error: {e}")));
+                        let _ = reader_events_tx.send(AcpEvent::Disconnected);
                         break;
                     }
                 }
@@ -180,8 +210,43 @@ impl PiClient {
         Ok(Self {
             child: Mutex::new(child),
             stdin: shared_stdin,
+            active_session_id: shared_session_id,
+            events_tx,
             next_id: AtomicU64::new(1),
         })
+    }
+
+    pub fn refresh_sessions(&self) -> Result<()> {
+        let active = self.active_session_id.lock().unwrap().clone();
+        let _ = self
+            .events_tx
+            .send(AcpEvent::SessionsList(scan_pi_sessions(&active)));
+        Ok(())
+    }
+
+    pub fn resume_session(&self, session_path: &str) -> Result<()> {
+        let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut stdin = self.stdin.lock().unwrap();
+        write_json_line(
+            &mut stdin,
+            &json!({
+                "id": format!("switch_session_{seq}"),
+                "type": "switch_session",
+                "sessionPath": session_path
+            }),
+        )
+    }
+
+    pub fn new_session(&self) -> Result<()> {
+        let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut stdin = self.stdin.lock().unwrap();
+        write_json_line(
+            &mut stdin,
+            &json!({
+                "id": format!("new_session_{seq}"),
+                "type": "new_session"
+            }),
+        )
     }
 
     pub fn send_prompt(&self, text: &str) -> Result<()> {
@@ -524,6 +589,7 @@ fn handle_pi_event(
     context_window: &AtomicU64,
     last_used_tokens: &AtomicU64,
     catalog: &Mutex<Vec<PiModelMeta>>,
+    active_session_id: &Mutex<String>,
     stdin: Option<&Mutex<ChildStdin>>,
     tx: &mpsc::Sender<AcpEvent>,
 ) {
@@ -602,6 +668,8 @@ fn handle_pi_event(
                 stop_reason: "end_turn".to_string(),
                 error: None,
             });
+            let cur = active_session_id.lock().unwrap().clone();
+            let _ = tx.send(AcpEvent::SessionsList(scan_pi_sessions(&cur)));
         }
         "response" => {
             if msg.get("success").and_then(Value::as_bool) == Some(false) {
@@ -623,8 +691,61 @@ fn handle_pi_event(
                             );
                         }
                     }
+                    Some("switch_session" | "new_session") => {
+                        let cancelled = msg
+                            .pointer("/data/cancelled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if !cancelled
+                            && let Some(stdin_mtx) = stdin
+                            && let Ok(mut w) = stdin_mtx.lock()
+                        {
+                            let _ = write_json_line(
+                                &mut w,
+                                &json!({ "id": "sync_session_state", "type": "get_state" }),
+                            );
+                            let _ = write_json_line(
+                                &mut w,
+                                &json!({ "id": "sync_session_stats", "type": "get_session_stats" }),
+                            );
+                            let _ = write_json_line(
+                                &mut w,
+                                &json!({ "id": "sync_session_msgs", "type": "get_messages" }),
+                            );
+                        }
+                    }
                     Some("get_state") => {
                         if let Some(data) = msg.get("data") {
+                            let is_session_sync = msg.get("id").and_then(Value::as_str)
+                                == Some("sync_session_state");
+                            if is_session_sync {
+                                let sid = data
+                                    .get("sessionFile")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                let name = data
+                                    .get("sessionName")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.trim().is_empty())
+                                    .map(ToOwned::to_owned);
+                                let msg_count = data
+                                    .get("messageCount")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                                *active_session_id.lock().unwrap() = sid.clone();
+                                last_used_tokens.store(0, Ordering::Relaxed);
+                                let fallback_title = if msg_count == 0 {
+                                    Some("New Pi voice session".to_string())
+                                } else {
+                                    None
+                                };
+                                let _ = tx.send(AcpEvent::SessionSwitched {
+                                    session_id: sid.clone(),
+                                    title: name.or(fallback_title),
+                                });
+                                let _ = tx.send(AcpEvent::SessionsList(scan_pi_sessions(&sid)));
+                            }
                             let cat = catalog.lock().unwrap();
                             let (cfg, window) = build_pi_config_state(data, &cat);
                             drop(cat);
@@ -634,6 +755,49 @@ fn handle_pi_event(
                                 let _ = tx.send(AcpEvent::Usage {
                                     used: last_used_tokens.load(Ordering::Relaxed),
                                     size: window,
+                                });
+                            }
+                        }
+                    }
+                    Some("get_session_stats") => {
+                        if let Some(data) = msg.get("data") {
+                            let used = data
+                                .pointer("/contextUsage/tokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            let size = data
+                                .pointer("/contextUsage/contextWindow")
+                                .and_then(Value::as_u64)
+                                .unwrap_or_else(|| context_window.load(Ordering::Relaxed));
+                            last_used_tokens.store(used, Ordering::Relaxed);
+                            let _ = tx.send(AcpEvent::Usage { used, size });
+                        }
+                    }
+                    Some("get_messages") => {
+                        if let Some(arr) = msg.pointer("/data/messages").and_then(Value::as_array)
+                        {
+                            let mut set_fallback_title = false;
+                            for m in arr {
+                                let Some(role_str) = m.get("role").and_then(Value::as_str) else {
+                                    continue;
+                                };
+                                let role = match role_str {
+                                    "user" => HistoryRole::User,
+                                    "assistant" => HistoryRole::Assistant,
+                                    _ => continue,
+                                };
+                                let text = extract_pi_message_text(m);
+                                if text.trim().is_empty() {
+                                    continue;
+                                }
+                                if role == HistoryRole::User && !set_fallback_title {
+                                    set_fallback_title = true;
+                                    let _ = tx.send(AcpEvent::Title(shorten_title(&text, 72)));
+                                }
+                                let _ = tx.send(AcpEvent::HistoryMessage {
+                                    role,
+                                    text,
+                                    merge_prev: false,
                                 });
                             }
                         }
@@ -649,6 +813,203 @@ fn handle_pi_event(
         }
         _ => {}
     }
+}
+
+fn extract_pi_message_text(msg: &Value) -> String {
+    let Some(content) = msg.get("content") else {
+        return String::new();
+    };
+    if let Some(s) = content.as_str() {
+        return s.to_string();
+    }
+    if let Some(arr) = content.as_array() {
+        let mut out = String::new();
+        for block in arr {
+            if block.get("type").and_then(Value::as_str) == Some("text")
+                && let Some(t) = block.get("text").and_then(Value::as_str)
+                && !t.is_empty()
+            {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(t);
+            }
+        }
+        return out;
+    }
+    String::new()
+}
+
+fn shorten_title(raw: &str, max_chars: usize) -> String {
+    let single_line: String = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let count = single_line.chars().count();
+    if count <= max_chars {
+        single_line
+    } else {
+        let head: String = single_line.chars().take(max_chars).collect();
+        format!("{}…", head.trim_end())
+    }
+}
+
+fn format_system_time_iso(st: SystemTime) -> String {
+    let Ok(dur) = st.duration_since(UNIX_EPOCH) else {
+        return String::new();
+    };
+    let secs = dur.as_secs();
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+
+    // Civil calendar date from days since 1970-01-01 (Howard Hinnant algorithm).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+fn scan_pi_sessions(active_file: &str) -> Vec<SessionSummary> {
+    let Some(home) = std::env::var_os("HOME") else {
+        return Vec::new();
+    };
+    let root = PathBuf::from(home).join(".pi/agent/sessions");
+    let Ok(subdirs) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+
+    let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for dir_entry in subdirs.flatten() {
+        let dir_path = dir_entry.path();
+        if !dir_path.is_dir() {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(&dir_path) else {
+            continue;
+        };
+        for file_entry in files.flatten() {
+            let p = file_entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("jsonl") || !p.is_file() {
+                continue;
+            }
+            let mtime = file_entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            candidates.push((mtime, p));
+        }
+    }
+
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.truncate(120);
+
+    let mut sessions = Vec::new();
+    for (mtime, path) in candidates {
+        if let Some(summary) = parse_pi_session_file(&path, mtime, active_file) {
+            sessions.push(summary);
+        }
+    }
+    sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    sessions
+}
+
+fn parse_pi_session_file(
+    path: &Path,
+    mtime: SystemTime,
+    active_file: &str,
+) -> Option<SessionSummary> {
+    let path_str = path.to_str()?.to_string();
+    let file = fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+
+    let mut header_line = String::new();
+    if reader.read_line(&mut header_line).ok()? == 0 {
+        return None;
+    }
+    let header: Value = serde_json::from_str(header_line.trim()).ok()?;
+    if header.get("type").and_then(Value::as_str) != Some("session") {
+        return None;
+    }
+    let cwd = header
+        .get("cwd")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    // Pi refuses `switch_session` if the recorded working directory no longer exists.
+    if !cwd.is_empty() && !Path::new(&cwd).is_dir() {
+        return None;
+    }
+    let header_ts = header
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let mut custom_name: Option<String> = None;
+    let mut first_user: Option<String> = None;
+    let mut line = String::new();
+
+    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        if line.contains("\"session_info\"") {
+            if let Ok(v) = serde_json::from_str::<Value>(line.trim())
+                && v.get("type").and_then(Value::as_str) == Some("session_info")
+                && let Some(n) = v.get("name").and_then(Value::as_str)
+            {
+                let trimmed = n.trim();
+                if !trimmed.is_empty() {
+                    custom_name = Some(trimmed.to_string());
+                }
+            }
+        } else if first_user.is_none()
+            && line.contains("\"user\"")
+            && let Ok(v) = serde_json::from_str::<Value>(line.trim())
+            && v.get("type").and_then(Value::as_str) == Some("message")
+            && let Some(msg) = v.get("message")
+            && msg.get("role").and_then(Value::as_str) == Some("user")
+        {
+            let txt = extract_pi_message_text(msg);
+            if !txt.trim().is_empty() {
+                first_user = Some(shorten_title(&txt, 72));
+            }
+        }
+        line.clear();
+    }
+
+    if custom_name.is_none() && first_user.is_none() && path_str != active_file {
+        return None;
+    }
+
+    let title = custom_name
+        .or(first_user)
+        .unwrap_or_else(|| "New Pi voice session".to_string());
+    let updated_at = if mtime > UNIX_EPOCH {
+        format_system_time_iso(mtime)
+    } else {
+        header_ts
+    };
+    let is_automated = is_automated_session_title(&title);
+
+    Some(SessionSummary {
+        id: path_str,
+        title,
+        cwd,
+        updated_at,
+        favorite: false,
+        is_automated,
+    })
 }
 
 fn parse_pi_ui_request(msg: &Value) -> Option<PermissionRequest> {
@@ -730,6 +1091,7 @@ mod tests {
         let window = AtomicU64::new(200_000);
         let used = AtomicU64::new(0);
         let cat = Mutex::new(Vec::new());
+        let active_sid = Mutex::new(String::new());
         let delta_msg = json!({
             "type": "message_update",
             "assistantMessageEvent": {
@@ -737,13 +1099,21 @@ mod tests {
                 "delta": "pong"
             }
         });
-        handle_pi_event(&delta_msg, &window, &used, &cat, None, &tx);
+        handle_pi_event(&delta_msg, &window, &used, &cat, &active_sid, None, &tx);
         match rx.try_recv().unwrap() {
             AcpEvent::TextDelta(t) => assert_eq!(t, "pong"),
             other => panic!("unexpected event: {other:?}"),
         }
 
-        handle_pi_event(&json!({ "type": "agent_end" }), &window, &used, &cat, None, &tx);
+        handle_pi_event(
+            &json!({ "type": "agent_end" }),
+            &window,
+            &used,
+            &cat,
+            &active_sid,
+            None,
+            &tx,
+        );
         match rx.try_recv().unwrap() {
             AcpEvent::TurnComplete { stop_reason, error } => {
                 assert_eq!(stop_reason, "end_turn");

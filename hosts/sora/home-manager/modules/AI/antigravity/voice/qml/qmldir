@@ -4,3 +4,4 @@ WaveformMeter 1.0 WaveformMeter.qml
 TranscriptView 1.0 TranscriptView.qml
 ModalCard 1.0 ModalCard.qml
 ConfigPicker 1.0 ConfigPicker.qml
+SessionPicker 1.0 SessionPicker.qml

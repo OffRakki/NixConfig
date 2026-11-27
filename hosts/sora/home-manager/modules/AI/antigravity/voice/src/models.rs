@@ -3,6 +3,7 @@
 
 use crate::sherpa::KokoroPaths;
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -23,18 +24,76 @@ pub struct ModelBundle {
     pub kokoro: KokoroPaths,
 }
 
-pub fn data_root() -> PathBuf {
+pub fn voice_state_dir() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
         && !xdg.trim().is_empty()
     {
-        return PathBuf::from(xdg).join("agy-voice").join("models");
+        return PathBuf::from(xdg).join("agy-voice");
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
     PathBuf::from(home)
         .join(".local")
         .join("share")
         .join("agy-voice")
-        .join("models")
+}
+
+pub fn data_root() -> PathBuf {
+    voice_state_dir().join("models")
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct FavoritesStore {
+    #[serde(default)]
+    pub agy: Vec<String>,
+    #[serde(default)]
+    pub pi: Vec<String>,
+}
+
+impl FavoritesStore {
+    fn file_path() -> PathBuf {
+        voice_state_dir().join("favorites.json")
+    }
+
+    pub fn load() -> Self {
+        let path = Self::file_path();
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let path = Self::file_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        let serialized = serde_json::to_string_pretty(self)?;
+        fs::write(&tmp, serialized)?;
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    pub fn is_favorite(&self, is_pi: bool, id: &str) -> bool {
+        let list = if is_pi { &self.pi } else { &self.agy };
+        list.iter().any(|x| x == id)
+    }
+
+    pub fn toggle(&mut self, is_pi: bool, id: &str) -> bool {
+        if id.is_empty() || id == "__new__" {
+            return false;
+        }
+        let list = if is_pi { &mut self.pi } else { &mut self.agy };
+        let now_fav = if let Some(pos) = list.iter().position(|x| x == id) {
+            list.remove(pos);
+            false
+        } else {
+            list.insert(0, id.to_string());
+            true
+        };
+        let _ = self.save();
+        now_fav
+    }
 }
 
 fn whisper_shared_dir() -> PathBuf {

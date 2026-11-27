@@ -11,7 +11,10 @@ mod speech;
 mod stt;
 mod tui;
 
-use acp::{AcpClient, AcpEvent, BackendConfigState, PermissionOption, PermissionRequest};
+use acp::{
+    AcpClient, AcpEvent, BackendConfigState, HistoryRole, PermissionOption, PermissionRequest,
+    SessionSummary,
+};
 use anyhow::{Context, Result};
 use audio::{
     CAPTURE_SAMPLE_RATE, MicCapture, SampleRing, VAD_WINDOW_SAMPLES, frame_rms,
@@ -23,7 +26,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use models::{resolve_models, setup_models, setup_models_with_progress};
+use models::{FavoritesStore, resolve_models, setup_models, setup_models_with_progress};
 use overlay::OverlayAction;
 use pi::PiClient;
 use ratatui::Terminal;
@@ -260,6 +263,13 @@ pub(crate) struct BackendRouter {
     pi_config: BackendConfigState,
     agy_usage: (u64, u64),
     pi_usage: (u64, u64),
+    agy_session_id: String,
+    pi_session_id: String,
+    agy_session_title: String,
+    pi_session_title: String,
+    agy_sessions: Vec<SessionSummary>,
+    pi_sessions: Vec<SessionSummary>,
+    favorites: FavoritesStore,
     cwd: PathBuf,
     agy_model_arg: String,
     agy_effort_arg: String,
@@ -292,6 +302,13 @@ impl BackendRouter {
             },
             agy_usage: (0, 0),
             pi_usage: (0, 0),
+            agy_session_id: String::new(),
+            pi_session_id: String::new(),
+            agy_session_title: "New voice session".to_string(),
+            pi_session_title: "New Pi voice session".to_string(),
+            agy_sessions: Vec::new(),
+            pi_sessions: Vec::new(),
+            favorites: FavoritesStore::load(),
             cwd,
             agy_model_arg,
             agy_effort_arg,
@@ -396,6 +413,169 @@ impl BackendRouter {
             RouterBackend::Agy => self.agy_usage = (used, size),
             RouterBackend::Pi => self.pi_usage = (used, size),
         }
+    }
+
+    pub(crate) fn active_session_id(&self) -> &str {
+        match self.active {
+            RouterBackend::Agy => &self.agy_session_id,
+            RouterBackend::Pi => &self.pi_session_id,
+        }
+    }
+
+    pub(crate) fn active_session_title(&self) -> &str {
+        match self.active {
+            RouterBackend::Agy => &self.agy_session_title,
+            RouterBackend::Pi => &self.pi_session_title,
+        }
+    }
+
+    pub(crate) fn active_sessions(&self) -> &[SessionSummary] {
+        match self.active {
+            RouterBackend::Agy => &self.agy_sessions,
+            RouterBackend::Pi => &self.pi_sessions,
+        }
+    }
+
+    pub(crate) fn record_sessions(
+        &mut self,
+        backend: RouterBackend,
+        mut list: Vec<SessionSummary>,
+    ) {
+        let is_pi = backend == RouterBackend::Pi;
+        for item in &mut list {
+            item.favorite = self.favorites.is_favorite(is_pi, &item.id);
+        }
+        let active_id = match backend {
+            RouterBackend::Agy => &self.agy_session_id,
+            RouterBackend::Pi => &self.pi_session_id,
+        };
+        if let Some(found) = list.iter().find(|s| s.id == *active_id) {
+            match backend {
+                RouterBackend::Agy => self.agy_session_title = found.title.clone(),
+                RouterBackend::Pi => self.pi_session_title = found.title.clone(),
+            }
+        }
+        match backend {
+            RouterBackend::Agy => self.agy_sessions = list,
+            RouterBackend::Pi => self.pi_sessions = list,
+        }
+    }
+
+    pub(crate) fn record_session_switched(
+        &mut self,
+        backend: RouterBackend,
+        session_id: String,
+        title: Option<String>,
+    ) -> String {
+        let resolved = title
+            .or_else(|| {
+                let list = match backend {
+                    RouterBackend::Agy => &self.agy_sessions,
+                    RouterBackend::Pi => &self.pi_sessions,
+                };
+                list.iter()
+                    .find(|s| s.id == session_id)
+                    .map(|s| s.title.clone())
+            })
+            .unwrap_or_else(|| match backend {
+                RouterBackend::Agy => "Resumed session".to_string(),
+                RouterBackend::Pi => "Resumed Pi session".to_string(),
+            });
+        match backend {
+            RouterBackend::Agy => {
+                self.agy_session_id = session_id;
+                self.agy_session_title = resolved.clone();
+                self.agy_usage.0 = 0;
+            }
+            RouterBackend::Pi => {
+                self.pi_session_id = session_id;
+                self.pi_session_title = resolved.clone();
+                self.pi_usage.0 = 0;
+            }
+        }
+        resolved
+    }
+
+    pub(crate) fn record_session_title(&mut self, backend: RouterBackend, title: String) {
+        match backend {
+            RouterBackend::Agy => {
+                self.agy_session_title = title.clone();
+                if let Some(s) = self
+                    .agy_sessions
+                    .iter_mut()
+                    .find(|s| s.id == self.agy_session_id)
+                {
+                    s.title = title;
+                }
+            }
+            RouterBackend::Pi => {
+                self.pi_session_title = title.clone();
+                if let Some(s) = self
+                    .pi_sessions
+                    .iter_mut()
+                    .find(|s| s.id == self.pi_session_id)
+                {
+                    s.title = title;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn refresh_sessions(&self) -> Result<()> {
+        match self.active {
+            RouterBackend::Agy => self
+                .agy
+                .as_ref()
+                .context("agy backend not connected")?
+                .refresh_sessions(),
+            RouterBackend::Pi => self
+                .pi
+                .as_ref()
+                .context("pi backend not connected")?
+                .refresh_sessions(),
+        }
+    }
+
+    pub(crate) fn resume_session(&self, id: &str) -> Result<()> {
+        if id == "__new__" {
+            return match self.active {
+                RouterBackend::Agy => self
+                    .agy
+                    .as_ref()
+                    .context("agy backend not connected")?
+                    .new_session(),
+                RouterBackend::Pi => self
+                    .pi
+                    .as_ref()
+                    .context("pi backend not connected")?
+                    .new_session(),
+            };
+        }
+        match self.active {
+            RouterBackend::Agy => self
+                .agy
+                .as_ref()
+                .context("agy backend not connected")?
+                .resume_session(id),
+            RouterBackend::Pi => self
+                .pi
+                .as_ref()
+                .context("pi backend not connected")?
+                .resume_session(id),
+        }
+    }
+
+    pub(crate) fn toggle_favorite(&mut self, id: &str) -> bool {
+        let is_pi = self.active == RouterBackend::Pi;
+        let now_fav = self.favorites.toggle(is_pi, id);
+        let list = match self.active {
+            RouterBackend::Agy => &mut self.agy_sessions,
+            RouterBackend::Pi => &mut self.pi_sessions,
+        };
+        if let Some(item) = list.iter_mut().find(|s| s.id == id) {
+            item.favorite = now_fav;
+        }
+        now_fav
     }
 
     fn set_model(&self, model_id: &str) -> Result<()> {
@@ -838,6 +1018,41 @@ fn main() -> Result<()> {
                             }
                             rt.router.record_config(source, cfg);
                         }
+                        AcpEvent::SessionsList(list) => {
+                            rt.router.record_sessions(source, list);
+                            if source == state.router {
+                                state.session_title =
+                                    rt.router.active_session_title().to_string();
+                            }
+                        }
+                        AcpEvent::SessionSwitched { session_id, title } => {
+                            let resolved =
+                                rt.router.record_session_switched(source, session_id, title);
+                            if source == state.router {
+                                rt.tts_cancel.store(true, Ordering::Relaxed);
+                                sentences.clear();
+                                turn_active = false;
+                                active_tools.clear();
+                                state.entries.clear();
+                                state.streaming_assistant = None;
+                                state.tokens_used = 0;
+                                state.session_title = resolved;
+                                state.status = idle_status(&state);
+                            }
+                        }
+                        AcpEvent::HistoryMessage {
+                            role,
+                            text,
+                            merge_prev,
+                        } => {
+                            if source == state.router {
+                                let mapped = match role {
+                                    HistoryRole::User => Role::User,
+                                    HistoryRole::Assistant => Role::Assistant,
+                                };
+                                state.push_history(mapped, text, merge_prev);
+                            }
+                        }
                         AcpEvent::TextDelta(delta) => {
                             if source != state.router {
                                 continue;
@@ -886,6 +1101,7 @@ fn main() -> Result<()> {
                             }
                         }
                         AcpEvent::Title(title) => {
+                            rt.router.record_session_title(source, title.clone());
                             if source == state.router {
                                 state.session_title = title;
                             }
@@ -1119,6 +1335,7 @@ fn handle_key(
                         state.router = target;
                         state.model_label = router.active_model_label();
                         state.thinking_label = router.active_config().thinking_label.clone();
+                        state.session_title = router.active_session_title().to_string();
                         let (used, size) = router.active_usage();
                         state.tokens_used = used;
                         state.tokens_limit = size;
@@ -1132,6 +1349,58 @@ fn handle_key(
                         state.notice = Some(format!("Failed to start [{}]: {e}", target.label()));
                     }
                 }
+            }
+        }
+        KeyCode::Char('l') | KeyCode::Char('/') => {
+            let _ = router.refresh_sessions();
+            let sessions = router.active_sessions();
+            let active_id = router.active_session_id().to_string();
+            let mut options = vec![PermissionOption {
+                option_id: "__new__".to_string(),
+                name: "+ New voice session".to_string(),
+            }];
+            for fav in sessions.iter().filter(|s| s.favorite) {
+                options.push(PermissionOption {
+                    option_id: fav.id.clone(),
+                    name: format!("★ {}", fav.title),
+                });
+            }
+            for rec in sessions
+                .iter()
+                .filter(|s| !s.favorite && (!s.is_automated || s.id == active_id))
+                .take(5)
+            {
+                options.push(PermissionOption {
+                    option_id: rec.id.clone(),
+                    name: rec.title.clone(),
+                });
+            }
+            let selected = options
+                .iter()
+                .position(|o| o.option_id == active_id)
+                .unwrap_or(0);
+            state.modal = Some(ModalState {
+                request: PermissionRequest {
+                    rpc_id: serde_json::json!("__local_resume_session__"),
+                    title: format!("Resume {} session (★ Favorites + Last 5)", state.router.label()),
+                    kind: "resume".to_string(),
+                    detail: None,
+                    options,
+                },
+                selected,
+            });
+        }
+        KeyCode::Char('f') => {
+            let active_id = router.active_session_id().to_string();
+            if active_id.is_empty() {
+                state.notice = Some("No active session ID yet".to_string());
+            } else {
+                let fav = router.toggle_favorite(&active_id);
+                state.notice = Some(if fav {
+                    format!("★ Favorited session: {}", state.session_title)
+                } else {
+                    format!("Removed favorite: {}", state.session_title)
+                });
             }
         }
         KeyCode::Char('o') => {
@@ -1316,6 +1585,14 @@ fn apply_tui_modal_choice(
                 match router.set_thinking(id) {
                     Ok(()) => state.notice = Some(format!("Thinking -> {label}")),
                     Err(e) => state.notice = Some(format!("Failed to set thinking: {e}")),
+                }
+            }
+        }
+        Some("__local_resume_session__") => {
+            if let Some(id) = opt_id {
+                match router.resume_session(id) {
+                    Ok(()) => state.notice = Some(format!("Session -> {label}")),
+                    Err(e) => state.notice = Some(format!("Failed to load session: {e}")),
                 }
             }
         }
