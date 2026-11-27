@@ -39,6 +39,7 @@
         pkgs.temurin-bin-25
       ];
     })
+    inputs.oneclient.packages.${pkgs.stdenv.hostPlatform.system}.default
     pomodoro-gtk
     qbittorrent-nox
     passmark-performancetest

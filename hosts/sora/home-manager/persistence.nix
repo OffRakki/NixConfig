@@ -12,6 +12,7 @@
     ".local/share/containers"
     ".local/share/TelegramDesktop"
     ".local/share/PrismLauncher"
+    ".local/share/Polyfrost"
     ".local/share/applications"
     ".local/share/keyrings"
     ".local/state/quickshell"
