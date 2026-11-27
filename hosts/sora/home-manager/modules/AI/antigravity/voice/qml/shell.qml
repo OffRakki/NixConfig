@@ -66,12 +66,24 @@ ShellRoot {
         implicitWidth: 820
         implicitHeight: Math.min(screen ? screen.height - 64 : 880, 880)
 
-        focusable: VoiceService.focusNeeded
         WlrLayershell.layer: WlrLayer.Overlay
         WlrLayershell.namespace: "agy-voice"
         WlrLayershell.keyboardFocus: VoiceService.focusNeeded
-            ? WlrKeyboardFocus.OnDemand
+            ? WlrKeyboardFocus.Exclusive
             : WlrKeyboardFocus.None
+
+        // Release focus cleanly when clicking outside the HUD onto a tiled window.
+        HyprlandFocusGrab {
+            windows: [win]
+            active: VoiceService.focusNeeded && !VoiceService.modalActive
+            onCleared: {
+                VoiceService.typingFocused = false
+                if (VoiceService.sessionPickerOpen)
+                    VoiceService.closeSessionPicker()
+                if (VoiceService.pickerMode.length > 0)
+                    VoiceService.closePicker()
+            }
+        }
 
         // Only intercept mouse input inside the visible pill/drawer/modal card.
         mask: Region {
@@ -1122,6 +1134,10 @@ ShellRoot {
                                 visible: !VoiceService.typingFocused
                                 cursorShape: Qt.IBeamCursor
                                 onClicked: {
+                                    if (VoiceService.sessionPickerOpen)
+                                        VoiceService.closeSessionPicker()
+                                    if (VoiceService.pickerMode.length > 0)
+                                        VoiceService.closePicker()
                                     VoiceService.typingFocused = true
                                     Qt.callLater(() => promptInput.forceActiveFocus())
                                 }
