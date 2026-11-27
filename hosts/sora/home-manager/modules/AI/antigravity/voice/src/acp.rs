@@ -1,6 +1,7 @@
 //! Antigravity Agent Client Protocol (`agy acp`) stdio JSON-RPC client.
 
 use anyhow::{Context, Result, bail};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -10,6 +11,23 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 pub const VOICE_SYSTEM_APPEND: &str = "Live voice session (agy-voice): your replies are shown in the terminal and spoken aloud by local TTS. Keep spoken prose concise, natural, and conversational. Put code, file paths, CLI commands, diffs, and tables in markdown for the screen without spelling out raw flags, paths, URLs, or commit hashes in prose. Stay quiet while tools execute instead of narrating every step; speak only meaningful updates or the final answer.";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SelectOption {
+    pub id: String,
+    pub label: String,
+    pub group: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackendConfigState {
+    pub model_id: String,
+    pub model_label: String,
+    pub available_models: Vec<SelectOption>,
+    pub thinking_id: String,
+    pub thinking_label: String,
+    pub available_thinking: Vec<SelectOption>,
+}
 
 #[derive(Clone, Debug)]
 pub struct PermissionOption {
@@ -32,6 +50,7 @@ pub enum AcpEvent {
         session_id: String,
         model_label: Option<String>,
     },
+    ConfigUpdate(BackendConfigState),
     TextDelta(String),
     Thinking,
     ToolCall {
@@ -147,37 +166,81 @@ impl AcpClient {
             .context("missing `sessionId` in session/new response")?
             .to_string();
 
-        let mut model_label = result
-            .pointer("/models/currentModelId")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
+        let mut config_state = parse_config_options_container(result).unwrap_or_default();
+        if config_state.model_label.is_empty()
+            && let Some(fallback_id) = result
+                .pointer("/models/currentModelId")
+                .and_then(Value::as_str)
+        {
+            config_state.model_id = fallback_id.to_string();
+            config_state.model_label = fallback_id.to_string();
+        }
 
         let mut next_id = 3u64;
+        let mut suffix_effort: Option<String> = None;
 
         // 3. Optional model override
-        if let Some(model_id) = model_override {
-            let id = next_id;
-            next_id += 1;
-            write_json_line(
-                &mut stdin,
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "method": "session/set_model",
-                    "params": {
-                        "sessionId": session_id,
-                        "modelId": model_id
+        if let Some(raw_model) = model_override {
+            if let Some((base_model, inferred_effort)) =
+                resolve_acp_model_option(raw_model, &config_state.available_models)
+            {
+                suffix_effort = inferred_effort;
+                if base_model != config_state.model_id {
+                    let id = next_id;
+                    next_id += 1;
+                    write_json_line(
+                        &mut stdin,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "method": "session/set_config_option",
+                            "params": {
+                                "sessionId": session_id,
+                                "configId": "model",
+                                "value": base_model
+                            }
+                        }),
+                    )?;
+                    let resp = read_response_for_id(&mut reader, id)?;
+                    if let Some(res) = resp.get("result")
+                        && let Some(updated) = parse_config_options_container(res)
+                    {
+                        config_state = updated;
                     }
-                }),
-            )?;
-            let resp = read_response_for_id(&mut reader, id)?;
-            if resp.get("error").is_none() {
-                model_label = Some(model_id.to_string());
+                }
+            } else {
+                let id = next_id;
+                next_id += 1;
+                write_json_line(
+                    &mut stdin,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": "session/set_model",
+                        "params": {
+                            "sessionId": session_id,
+                            "modelId": raw_model
+                        }
+                    }),
+                )?;
+                let resp = read_response_for_id(&mut reader, id)?;
+                if resp.get("error").is_none() {
+                    config_state.model_id = raw_model.to_string();
+                    config_state.model_label = raw_model.to_string();
+                }
             }
         }
 
         // 4. Optional reasoning effort (`thought_level`) override
-        if let Some(effort) = effort_override {
+        let desired_effort = effort_override.or(suffix_effort.as_deref());
+        if let Some(effort) = desired_effort
+            && (config_state.available_thinking.is_empty()
+                || config_state
+                    .available_thinking
+                    .iter()
+                    .any(|o| o.id == effort))
+            && config_state.thinking_id != effort
+        {
             let id = next_id;
             next_id += 1;
             write_json_line(
@@ -193,13 +256,23 @@ impl AcpClient {
                     }
                 }),
             )?;
-            let _ = read_response_for_id(&mut reader, id)?;
+            let resp = read_response_for_id(&mut reader, id)?;
+            if let Some(res) = resp.get("result")
+                && let Some(updated) = parse_config_options_container(res)
+            {
+                config_state = updated;
+            }
         }
 
+        let ready_label = (!config_state.model_label.is_empty())
+            .then(|| config_state.model_label.clone());
         let _ = events_tx.send(AcpEvent::Ready {
             session_id: session_id.clone(),
-            model_label,
+            model_label: ready_label,
         });
+        if !config_state.available_models.is_empty() || !config_state.model_label.is_empty() {
+            let _ = events_tx.send(AcpEvent::ConfigUpdate(config_state));
+        }
 
         let active_prompt_id = Arc::new(Mutex::new(None));
         let active_prompt_reader = Arc::clone(&active_prompt_id);
@@ -270,6 +343,38 @@ impl AcpClient {
         write_json_line(&mut stdin, &payload)
     }
 
+    pub fn set_model(&self, model_id: &str) -> Result<()> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/set_config_option",
+            "params": {
+                "sessionId": self.session_id,
+                "configId": "model",
+                "value": model_id
+            }
+        });
+        let mut stdin = self.stdin.lock().unwrap();
+        write_json_line(&mut stdin, &payload)
+    }
+
+    pub fn set_thinking(&self, level: &str) -> Result<()> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/set_config_option",
+            "params": {
+                "sessionId": self.session_id,
+                "configId": "thought_level",
+                "value": level
+            }
+        });
+        let mut stdin = self.stdin.lock().unwrap();
+        write_json_line(&mut stdin, &payload)
+    }
+
     pub fn cancel(&self) -> Result<()> {
         let payload = json!({
             "jsonrpc": "2.0",
@@ -306,6 +411,91 @@ impl Drop for AcpClient {
             let _ = child.wait();
         }
     }
+}
+
+fn resolve_acp_model_option(
+    raw: &str,
+    options: &[SelectOption],
+) -> Option<(String, Option<String>)> {
+    if options.iter().any(|o| o.id == raw) {
+        return Some((raw.to_string(), None));
+    }
+    for suffix in ["xhigh", "medium", "high", "low"] {
+        if let Some(prefix) = raw.strip_suffix(&format!("-{suffix}"))
+            && options.iter().any(|o| o.id == prefix)
+        {
+            return Some((prefix.to_string(), Some(suffix.to_string())));
+        }
+    }
+    None
+}
+
+fn parse_config_options_container(container: &Value) -> Option<BackendConfigState> {
+    let arr = container.get("configOptions")?.as_array()?;
+    let mut state = BackendConfigState::default();
+
+    for item in arr {
+        let Some(id) = item.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        match id {
+            "model" => {
+                state.model_id = item
+                    .get("currentValue")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(opts) = item.get("options").and_then(Value::as_array) {
+                    for opt in opts {
+                        let val = opt.get("value").and_then(Value::as_str).unwrap_or("");
+                        let name = opt.get("name").and_then(Value::as_str).unwrap_or(val);
+                        if !val.is_empty() {
+                            state.available_models.push(SelectOption {
+                                id: val.to_string(),
+                                label: name.to_string(),
+                                group: String::new(),
+                            });
+                        }
+                    }
+                }
+                state.model_label = state
+                    .available_models
+                    .iter()
+                    .find(|o| o.id == state.model_id)
+                    .map(|o| o.label.clone())
+                    .unwrap_or_else(|| state.model_id.clone());
+            }
+            "thought_level" => {
+                state.thinking_id = item
+                    .get("currentValue")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(opts) = item.get("options").and_then(Value::as_array) {
+                    for opt in opts {
+                        let val = opt.get("value").and_then(Value::as_str).unwrap_or("");
+                        let name = opt.get("name").and_then(Value::as_str).unwrap_or(val);
+                        if !val.is_empty() {
+                            state.available_thinking.push(SelectOption {
+                                id: val.to_string(),
+                                label: name.to_string(),
+                                group: String::new(),
+                            });
+                        }
+                    }
+                }
+                state.thinking_label = state
+                    .available_thinking
+                    .iter()
+                    .find(|o| o.id == state.thinking_id)
+                    .map(|o| o.label.clone())
+                    .unwrap_or_else(|| state.thinking_id.clone());
+            }
+            _ => {}
+        }
+    }
+
+    Some(state)
 }
 
 fn write_json_line(stdin: &mut ChildStdin, val: &Value) -> Result<()> {
@@ -362,7 +552,7 @@ fn handle_incoming_message(
         return;
     }
 
-    // 2. Response to our active `session/prompt` request
+    // 2. Response to our JSON-RPC requests (`session/prompt`, `session/set_config_option`, etc.)
     if let Some(resp_id) = msg.get("id").and_then(Value::as_u64) {
         let is_prompt = {
             let mut active = active_prompt_id.lock().unwrap();
@@ -395,6 +585,17 @@ fn handle_incoming_message(
                     error: None,
                 });
             }
+        } else if let Some(err) = msg.get("error") {
+            let err_msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| err.to_string());
+            let _ = tx.send(AcpEvent::Error(err_msg));
+        } else if let Some(res) = msg.get("result")
+            && let Some(cfg) = parse_config_options_container(res)
+        {
+            let _ = tx.send(AcpEvent::ConfigUpdate(cfg));
         }
     }
 }
@@ -441,6 +642,11 @@ fn parse_session_update(update: &Value, tx: &mpsc::Sender<AcpEvent>) {
         "session_info_update" => {
             if let Some(title) = update.get("title").and_then(Value::as_str) {
                 let _ = tx.send(AcpEvent::Title(title.to_string()));
+            }
+        }
+        "config_option_update" => {
+            if let Some(cfg) = parse_config_options_container(update) {
+                let _ = tx.send(AcpEvent::ConfigUpdate(cfg));
             }
         }
         _ => {}
@@ -537,5 +743,48 @@ mod tests {
         assert_eq!(req.title, "Run cargo test");
         assert_eq!(req.options.len(), 2);
         assert_eq!(req.options[0].option_id, "allow_once");
+    }
+
+    #[test]
+    fn parses_config_options_and_resolves_suffixed_model() {
+        let payload = json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "currentValue": "gemini-4-neon",
+                    "options": [
+                        { "value": "gemini-4-neon", "name": "Gemini 4 Neon" },
+                        { "value": "claude-opus-5-5", "name": "Claude Opus 5.5" },
+                        { "value": "gpt-oss-120b-medium", "name": "GPT-OSS 120B (Medium)" }
+                    ]
+                },
+                {
+                    "id": "thought_level",
+                    "currentValue": "high",
+                    "options": [
+                        { "value": "low", "name": "Low" },
+                        { "value": "medium", "name": "Medium" },
+                        { "value": "high", "name": "High" },
+                        { "value": "xhigh", "name": "Extra" }
+                    ]
+                }
+            ]
+        });
+        let cfg = parse_config_options_container(&payload).unwrap();
+        assert_eq!(cfg.model_id, "gemini-4-neon");
+        assert_eq!(cfg.model_label, "Gemini 4 Neon");
+        assert_eq!(cfg.thinking_id, "high");
+        assert_eq!(cfg.thinking_label, "High");
+        assert_eq!(cfg.available_models.len(), 3);
+        assert_eq!(cfg.available_thinking.len(), 4);
+
+        assert_eq!(
+            resolve_acp_model_option("gemini-4-neon-medium", &cfg.available_models),
+            Some(("gemini-4-neon".to_string(), Some("medium".to_string())))
+        );
+        assert_eq!(
+            resolve_acp_model_option("gpt-oss-120b-medium", &cfg.available_models),
+            Some(("gpt-oss-120b-medium".to_string(), None))
+        );
     }
 }

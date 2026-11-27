@@ -63,8 +63,8 @@ ShellRoot {
         }
         margins.bottom: 44
 
-        implicitWidth: 760
-        implicitHeight: 580
+        implicitWidth: 800
+        implicitHeight: 740
 
         focusable: VoiceService.focusNeeded
         WlrLayershell.layer: WlrLayer.Overlay
@@ -84,6 +84,23 @@ ShellRoot {
                 const next = win.focusedScreen()
                 if (next && win.screen !== next)
                     win.screen = next
+            }
+        }
+
+        function thinkingAccentColor() {
+            switch (VoiceService.thinkingId) {
+            case "xhigh":
+            case "max":
+                return ThemeService.orange
+            case "high":
+                return ThemeService.purple
+            case "medium":
+                return ThemeService.green
+            case "low":
+            case "minimal":
+                return ThemeService.cyan
+            default:
+                return ThemeService.dim
             }
         }
 
@@ -108,7 +125,7 @@ ShellRoot {
 
         Column {
             id: hudStack
-            width: VoiceService.drawerOpen || VoiceService.modalActive ? 720 : 620
+            width: VoiceService.drawerOpen || VoiceService.modalActive || VoiceService.pickerMode.length > 0 ? 760 : 720
             anchors.bottom: parent.bottom
             anchors.horizontalCenter: parent.horizontalCenter
             spacing: 6
@@ -119,6 +136,11 @@ ShellRoot {
 
             // Floating Permission / Question modal (visible even when drawer is collapsed)
             ModalCard {
+                width: parent.width
+            }
+
+            // Floating Model & Thinking Picker popover (works for both AGY and PI)
+            ConfigPicker {
                 width: parent.width
             }
 
@@ -335,6 +357,87 @@ ShellRoot {
                             }
                         }
 
+                        // Model Selector Button (left-click: open picker, right-click: cycle)
+                        Rectangle {
+                            implicitWidth: Math.min(compactModelText.implicitWidth + 18, 138)
+                            implicitHeight: 24
+                            color: VoiceService.pickerMode === "model" || compactModelMouse.containsMouse
+                                ? ThemeService.withAlpha(ThemeService.cyan, 0.22)
+                                : ThemeService.withAlpha(ThemeService.panelAlt, 0.65)
+                            border.width: 1
+                            border.color: VoiceService.pickerMode === "model"
+                                ? ThemeService.cyan
+                                : ThemeService.withAlpha(ThemeService.cyan, 0.45)
+
+                            Text {
+                                id: compactModelText
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.verticalCenter: parent.verticalCenter
+                                anchors.leftMargin: 6
+                                anchors.rightMargin: 6
+                                horizontalAlignment: Text.AlignHCenter
+                                text: (VoiceService.modelLabel.length > 0 ? VoiceService.modelLabel : "Model") + " ▾"
+                                color: ThemeService.cyan
+                                font.family: ThemeService.fontFamily
+                                font.pixelSize: 10
+                                font.weight: Font.DemiBold
+                                elide: Text.ElideMiddle
+                            }
+
+                            MouseArea {
+                                id: compactModelMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: mouse => {
+                                    if (mouse.button === Qt.RightButton)
+                                        VoiceService.cycleModel()
+                                    else
+                                        VoiceService.togglePicker("model")
+                                }
+                            }
+                        }
+
+                        // Thinking Level Button (left-click: open picker, right-click: cycle)
+                        Rectangle {
+                            implicitWidth: compactThinkText.implicitWidth + 10
+                            implicitHeight: 24
+                            color: VoiceService.pickerMode === "thinking" || compactThinkMouse.containsMouse
+                                ? ThemeService.withAlpha(win.thinkingAccentColor(), 0.22)
+                                : ThemeService.withAlpha(ThemeService.panelAlt, 0.65)
+                            border.width: 1
+                            border.color: VoiceService.pickerMode === "thinking"
+                                ? win.thinkingAccentColor()
+                                : ThemeService.withAlpha(win.thinkingAccentColor(), 0.50)
+                            opacity: VoiceService.hasThinkingOptions ? 1.0 : 0.55
+
+                            Text {
+                                id: compactThinkText
+                                anchors.centerIn: parent
+                                text: "✦ " + VoiceService.thinkingBadge
+                                color: win.thinkingAccentColor()
+                                font.family: ThemeService.monoFamily
+                                font.pixelSize: 10
+                                font.weight: Font.Bold
+                            }
+
+                            MouseArea {
+                                id: compactThinkMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: mouse => {
+                                    if (mouse.button === Qt.RightButton)
+                                        VoiceService.cycleThinking()
+                                    else
+                                        VoiceService.togglePicker("thinking")
+                                }
+                            }
+                        }
+
                         // Mode Badge (left-click: VAD/PTT, right-click: Duplex)
                         Rectangle {
                             implicitWidth: modeLabel.implicitWidth + 10
@@ -472,7 +575,7 @@ ShellRoot {
 
                         Text {
                             Layout.fillWidth: true
-                            text: VoiceService.sessionTitle + (VoiceService.modelLabel.length > 0 ? " · " + VoiceService.modelLabel : "")
+                            text: VoiceService.sessionTitle
                             color: ThemeService.text
                             font.family: ThemeService.fontFamily
                             font.pixelSize: 12
@@ -514,6 +617,87 @@ ShellRoot {
                                 hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: VoiceService.switchRouter()
+                            }
+                        }
+
+                        // Model chip (left-click: picker, right-click: cycle)
+                        Rectangle {
+                            implicitWidth: Math.min(drawerModelText.implicitWidth + 16, 175)
+                            implicitHeight: 22
+                            color: VoiceService.pickerMode === "model" || drawerModelMouse.containsMouse
+                                ? ThemeService.withAlpha(ThemeService.cyan, 0.24)
+                                : ThemeService.withAlpha(ThemeService.panelAlt, 0.75)
+                            border.width: 1
+                            border.color: VoiceService.pickerMode === "model"
+                                ? ThemeService.cyan
+                                : ThemeService.withAlpha(ThemeService.cyan, 0.55)
+
+                            Text {
+                                id: drawerModelText
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.verticalCenter: parent.verticalCenter
+                                anchors.leftMargin: 6
+                                anchors.rightMargin: 6
+                                horizontalAlignment: Text.AlignHCenter
+                                text: (VoiceService.modelLabel.length > 0 ? VoiceService.modelLabel : "Model") + " ▾"
+                                color: ThemeService.cyan
+                                font.family: ThemeService.fontFamily
+                                font.pixelSize: 10
+                                font.weight: Font.DemiBold
+                                elide: Text.ElideMiddle
+                            }
+
+                            MouseArea {
+                                id: drawerModelMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: mouse => {
+                                    if (mouse.button === Qt.RightButton)
+                                        VoiceService.cycleModel()
+                                    else
+                                        VoiceService.togglePicker("model")
+                                }
+                            }
+                        }
+
+                        // Thinking Level chip (left-click: picker, right-click: cycle)
+                        Rectangle {
+                            implicitWidth: drawerThinkText.implicitWidth + 12
+                            implicitHeight: 22
+                            color: VoiceService.pickerMode === "thinking" || drawerThinkMouse.containsMouse
+                                ? ThemeService.withAlpha(win.thinkingAccentColor(), 0.24)
+                                : ThemeService.withAlpha(ThemeService.panelAlt, 0.75)
+                            border.width: 1
+                            border.color: VoiceService.pickerMode === "thinking"
+                                ? win.thinkingAccentColor()
+                                : ThemeService.withAlpha(win.thinkingAccentColor(), 0.55)
+                            opacity: VoiceService.hasThinkingOptions ? 1.0 : 0.55
+
+                            Text {
+                                id: drawerThinkText
+                                anchors.centerIn: parent
+                                text: "✦ " + VoiceService.thinkingBadge + " ▾"
+                                color: win.thinkingAccentColor()
+                                font.family: ThemeService.monoFamily
+                                font.pixelSize: 10
+                                font.weight: Font.Bold
+                            }
+
+                            MouseArea {
+                                id: drawerThinkMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: mouse => {
+                                    if (mouse.button === Qt.RightButton)
+                                        VoiceService.cycleThinking()
+                                    else
+                                        VoiceService.togglePicker("thinking")
+                                }
                             }
                         }
 

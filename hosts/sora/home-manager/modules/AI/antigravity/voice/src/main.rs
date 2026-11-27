@@ -11,7 +11,7 @@ mod speech;
 mod stt;
 mod tui;
 
-use acp::{AcpClient, AcpEvent};
+use acp::{AcpClient, AcpEvent, BackendConfigState, PermissionOption, PermissionRequest};
 use anyhow::{Context, Result};
 use audio::{
     CAPTURE_SAMPLE_RATE, MicCapture, SampleRing, VAD_WINDOW_SAMPLES, frame_rms,
@@ -256,6 +256,8 @@ pub(crate) struct BackendRouter {
     pi: Option<PiClient>,
     agy_model: String,
     pi_model: String,
+    agy_config: BackendConfigState,
+    pi_config: BackendConfigState,
     agy_usage: (u64, u64),
     pi_usage: (u64, u64),
     cwd: PathBuf,
@@ -280,6 +282,14 @@ impl BackendRouter {
             pi: None,
             agy_model: agy_model_arg.clone(),
             pi_model: "pi rpc".to_string(),
+            agy_config: BackendConfigState {
+                model_label: agy_model_arg.clone(),
+                ..BackendConfigState::default()
+            },
+            pi_config: BackendConfigState {
+                model_label: "pi rpc".to_string(),
+                ..BackendConfigState::default()
+            },
             agy_usage: (0, 0),
             pi_usage: (0, 0),
             cwd,
@@ -350,6 +360,13 @@ impl BackendRouter {
         }
     }
 
+    fn active_config(&self) -> &BackendConfigState {
+        match self.active {
+            RouterBackend::Agy => &self.agy_config,
+            RouterBackend::Pi => &self.pi_config,
+        }
+    }
+
     fn active_usage(&self) -> (u64, u64) {
         match self.active {
             RouterBackend::Agy => self.agy_usage,
@@ -364,11 +381,85 @@ impl BackendRouter {
         }
     }
 
+    fn record_config(&mut self, backend: RouterBackend, cfg: BackendConfigState) {
+        if !cfg.model_label.is_empty() {
+            self.record_model(backend, cfg.model_label.clone());
+        }
+        match backend {
+            RouterBackend::Agy => self.agy_config = cfg,
+            RouterBackend::Pi => self.pi_config = cfg,
+        }
+    }
+
     fn record_usage(&mut self, backend: RouterBackend, used: u64, size: u64) {
         match backend {
             RouterBackend::Agy => self.agy_usage = (used, size),
             RouterBackend::Pi => self.pi_usage = (used, size),
         }
+    }
+
+    fn set_model(&self, model_id: &str) -> Result<()> {
+        match self.active {
+            RouterBackend::Agy => self
+                .agy
+                .as_ref()
+                .context("agy backend not connected")?
+                .set_model(model_id),
+            RouterBackend::Pi => self
+                .pi
+                .as_ref()
+                .context("pi backend not connected")?
+                .set_model(model_id),
+        }
+    }
+
+    fn set_thinking(&self, level: &str) -> Result<()> {
+        match self.active {
+            RouterBackend::Agy => self
+                .agy
+                .as_ref()
+                .context("agy backend not connected")?
+                .set_thinking(level),
+            RouterBackend::Pi => self
+                .pi
+                .as_ref()
+                .context("pi backend not connected")?
+                .set_thinking(level),
+        }
+    }
+
+    fn cycle_model(&self) -> Result<Option<String>> {
+        let cfg = self.active_config();
+        if cfg.available_models.is_empty() {
+            return Ok(None);
+        }
+        let cur = cfg
+            .available_models
+            .iter()
+            .position(|o| o.id == cfg.model_id)
+            .unwrap_or(0);
+        let next = &cfg.available_models[(cur + 1) % cfg.available_models.len()];
+        let next_id = next.id.clone();
+        let next_label = next.label.clone();
+        self.set_model(&next_id)?;
+        Ok(Some(next_label))
+    }
+
+    fn cycle_thinking(&self) -> Result<Option<String>> {
+        let cfg = self.active_config();
+        if cfg.available_thinking.is_empty() {
+            return Ok(None);
+        }
+        let cur = cfg
+            .available_thinking
+            .iter()
+            .position(|o| o.id == cfg.thinking_id)
+            .unwrap_or(0);
+        let next = &cfg.available_thinking[(cur + 1) % cfg.available_thinking.len()];
+        let next_id = next.id.clone();
+        let next_label = next.label.clone();
+        self.set_thinking(&next_id)?;
+        Ok(Some(next_label))
     }
 
     fn send_prompt(&self, text: &str) -> Result<()> {
@@ -738,6 +829,15 @@ fn main() -> Result<()> {
                                 format!("Connected to {} (session {session_id})", source.label()),
                             );
                         }
+                        AcpEvent::ConfigUpdate(cfg) => {
+                            if source == state.router {
+                                if !cfg.model_label.is_empty() {
+                                    state.model_label = cfg.model_label.clone();
+                                }
+                                state.thinking_label = cfg.thinking_label.clone();
+                            }
+                            rt.router.record_config(source, cfg);
+                        }
                         AcpEvent::TextDelta(delta) => {
                             if source != state.router {
                                 continue;
@@ -933,8 +1033,7 @@ fn handle_key(
                     let chosen = m.request.options.get(m.selected);
                     let opt_id = chosen.map(|o| o.option_id.as_str());
                     let label = chosen.map(|o| o.name.as_str()).unwrap_or("cancelled");
-                    let _ = router.reply_modal(m.request.rpc_id, opt_id);
-                    state.push_entry(Role::System, format!("Selected: {label}"));
+                    apply_tui_modal_choice(router, state, m.request.rpc_id, opt_id, label);
                 }
             }
             KeyCode::Char(c) if ('1'..='9').contains(&c) => {
@@ -943,14 +1042,18 @@ fn handle_key(
                     && let Some(m) = state.modal.take()
                 {
                     let opt = &m.request.options[idx];
-                    let _ = router.reply_modal(m.request.rpc_id, Some(&opt.option_id));
-                    state.push_entry(Role::System, format!("Selected: {}", opt.name));
+                    apply_tui_modal_choice(
+                        router,
+                        state,
+                        m.request.rpc_id,
+                        Some(&opt.option_id),
+                        &opt.name,
+                    );
                 }
             }
             KeyCode::Esc => {
                 if let Some(m) = state.modal.take() {
-                    let _ = router.reply_modal(m.request.rpc_id, None);
-                    state.push_entry(Role::System, "Selection cancelled.");
+                    apply_tui_modal_choice(router, state, m.request.rpc_id, None, "cancelled");
                 }
             }
             _ => {}
@@ -1015,6 +1118,7 @@ fn handle_key(
                     Ok(()) => {
                         state.router = target;
                         state.model_label = router.active_model_label();
+                        state.thinking_label = router.active_config().thinking_label.clone();
                         let (used, size) = router.active_usage();
                         state.tokens_used = used;
                         state.tokens_limit = size;
@@ -1027,6 +1131,97 @@ fn handle_key(
                     Err(e) => {
                         state.notice = Some(format!("Failed to start [{}]: {e}", target.label()));
                     }
+                }
+            }
+        }
+        KeyCode::Char('o') => {
+            if *turn_active {
+                state.notice = Some("Cancel active turn before changing model".to_string());
+            } else {
+                let cfg = router.active_config().clone();
+                if cfg.available_models.is_empty() {
+                    state.notice = Some("No selectable models reported yet".to_string());
+                } else {
+                    let selected = cfg
+                        .available_models
+                        .iter()
+                        .position(|o| o.id == cfg.model_id)
+                        .unwrap_or(0);
+                    let options = cfg
+                        .available_models
+                        .iter()
+                        .map(|o| PermissionOption {
+                            option_id: o.id.clone(),
+                            name: if o.group.is_empty() {
+                                o.label.clone()
+                            } else {
+                                format!("{} ({})", o.label, o.group)
+                            },
+                        })
+                        .collect();
+                    state.modal = Some(ModalState {
+                        request: PermissionRequest {
+                            rpc_id: serde_json::json!("__local_set_model__"),
+                            title: format!("Select {} model", state.router.label()),
+                            kind: "model".to_string(),
+                            detail: None,
+                            options,
+                        },
+                        selected,
+                    });
+                }
+            }
+        }
+        KeyCode::Char('t') => {
+            if *turn_active {
+                state.notice = Some("Cancel active turn before changing thinking".to_string());
+            } else {
+                match router.cycle_thinking() {
+                    Ok(Some(next)) => {
+                        state.notice = Some(format!("Thinking level -> {next}"));
+                    }
+                    Ok(None) => {
+                        state.notice =
+                            Some("Current model has fixed thinking configuration".to_string());
+                    }
+                    Err(e) => {
+                        state.notice = Some(format!("Failed to change thinking: {e}"));
+                    }
+                }
+            }
+        }
+        KeyCode::Char('T') => {
+            if *turn_active {
+                state.notice = Some("Cancel active turn before changing thinking".to_string());
+            } else {
+                let cfg = router.active_config().clone();
+                if cfg.available_thinking.is_empty() {
+                    state.notice =
+                        Some("Current model has fixed thinking configuration".to_string());
+                } else {
+                    let selected = cfg
+                        .available_thinking
+                        .iter()
+                        .position(|o| o.id == cfg.thinking_id)
+                        .unwrap_or(0);
+                    let options = cfg
+                        .available_thinking
+                        .iter()
+                        .map(|o| PermissionOption {
+                            option_id: o.id.clone(),
+                            name: o.label.clone(),
+                        })
+                        .collect();
+                    state.modal = Some(ModalState {
+                        request: PermissionRequest {
+                            rpc_id: serde_json::json!("__local_set_thinking__"),
+                            title: format!("Select {} thinking level", state.router.label()),
+                            kind: "thinking".to_string(),
+                            detail: None,
+                            options,
+                        },
+                        selected,
+                    });
                 }
             }
         }
@@ -1098,6 +1293,41 @@ fn handle_key(
         _ => {}
     }
     false
+}
+
+fn apply_tui_modal_choice(
+    router: &BackendRouter,
+    state: &mut AppState,
+    rpc_id: serde_json::Value,
+    opt_id: Option<&str>,
+    label: &str,
+) {
+    match rpc_id.as_str() {
+        Some("__local_set_model__") => {
+            if let Some(id) = opt_id {
+                match router.set_model(id) {
+                    Ok(()) => state.notice = Some(format!("Model -> {label}")),
+                    Err(e) => state.notice = Some(format!("Failed to set model: {e}")),
+                }
+            }
+        }
+        Some("__local_set_thinking__") => {
+            if let Some(id) = opt_id {
+                match router.set_thinking(id) {
+                    Ok(()) => state.notice = Some(format!("Thinking -> {label}")),
+                    Err(e) => state.notice = Some(format!("Failed to set thinking: {e}")),
+                }
+            }
+        }
+        _ => {
+            let _ = router.reply_modal(rpc_id, opt_id);
+            if opt_id.is_some() {
+                state.push_entry(Role::System, format!("Selected: {label}"));
+            } else {
+                state.push_entry(Role::System, "Selection cancelled.");
+            }
+        }
+    }
 }
 
 fn spawn_mic_worker(

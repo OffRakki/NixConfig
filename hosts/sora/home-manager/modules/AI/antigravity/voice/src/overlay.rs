@@ -1,7 +1,7 @@
 //! Quickshell Wayland overlay lifecycle manager and headless JSON-lines engine
 //! for `agy-voice`.
 
-use crate::acp::AcpEvent;
+use crate::acp::{AcpEvent, BackendConfigState, SelectOption};
 use crate::speech::SentenceStream;
 use crate::tui::{AgentStatus, AppState, MicMode, ModalState, Role, RouterBackend};
 use crate::{AppEvent, TtsCommand, VoiceRuntime, idle_status, submit_prompt};
@@ -352,6 +352,10 @@ pub enum EngineCommand {
     ToggleDuplex,
     ToggleMode,
     SwitchRouter,
+    SetModel { model_id: String },
+    SetThinking { level: String },
+    CycleModel,
+    CycleThinking,
     PttToggle,
     PttPress,
     PttRelease,
@@ -378,11 +382,22 @@ enum UiEvent<'a> {
         ptt_active: bool,
         duplex: bool,
         session_title: &'a str,
+        model_id: &'a str,
         model_label: &'a str,
+        thinking_id: &'a str,
+        thinking_label: &'a str,
         tokens_used: u64,
         tokens_limit: u64,
         active_tool: &'a str,
         notice: &'a str,
+    },
+    Config {
+        model_id: &'a str,
+        model_label: &'a str,
+        models: &'a [SelectOption],
+        thinking_id: &'a str,
+        thinking_label: &'a str,
+        thinking_levels: &'a [SelectOption],
     },
     Rms {
         level: f32,
@@ -467,10 +482,13 @@ pub fn emit_boot_notice(
             ptt_active: false,
             duplex,
             session_title: "Antigravity Voice",
+            model_id: "",
             model_label: match router {
                 RouterBackend::Agy => "agy acp",
                 RouterBackend::Pi => "pi rpc",
             },
+            thinking_id: "",
+            thinking_label: "",
             tokens_used: 0,
             tokens_limit: 0,
             active_tool: "",
@@ -479,7 +497,12 @@ pub fn emit_boot_notice(
     );
 }
 
-fn emit_state(out: &mut impl Write, state: &AppState, active_tool: &str) {
+fn emit_state(
+    out: &mut impl Write,
+    state: &AppState,
+    cfg: &BackendConfigState,
+    active_tool: &str,
+) {
     emit_json(
         out,
         &UiEvent::State {
@@ -490,11 +513,28 @@ fn emit_state(out: &mut impl Write, state: &AppState, active_tool: &str) {
             ptt_active: state.ptt_active,
             duplex: state.duplex,
             session_title: &state.session_title,
+            model_id: &cfg.model_id,
             model_label: &state.model_label,
+            thinking_id: &cfg.thinking_id,
+            thinking_label: &state.thinking_label,
             tokens_used: state.tokens_used,
             tokens_limit: state.tokens_limit,
             active_tool,
             notice: state.notice.as_deref().unwrap_or(""),
+        },
+    );
+}
+
+fn emit_config(out: &mut impl Write, cfg: &BackendConfigState) {
+    emit_json(
+        out,
+        &UiEvent::Config {
+            model_id: &cfg.model_id,
+            model_label: &cfg.model_label,
+            models: &cfg.available_models,
+            thinking_id: &cfg.thinking_id,
+            thinking_label: &cfg.thinking_label,
+            thinking_levels: &cfg.available_thinking,
         },
     );
 }
@@ -648,12 +688,15 @@ pub fn run_engine(mut rt: VoiceRuntime, max_spoken_chars: usize) -> Result<()> {
     let mut active_tools: Vec<(String, String)> = Vec::new();
     let mut ptt_hold: Option<GlobalPttHold> = None;
 
+    let mut pending_config_toast = false;
     let mut last_rms_emit = Instant::now() - Duration::from_secs(1);
     let mut last_rms_val: f32 = -1.0;
 
     {
         let mut out = io::stdout().lock();
-        emit_state(&mut out, &state, "");
+        let cfg = rt.router.active_config();
+        emit_config(&mut out, cfg);
+        emit_state(&mut out, &state, cfg, "");
     }
 
     loop {
@@ -673,7 +716,7 @@ pub fn run_engine(mut rt: VoiceRuntime, max_spoken_chars: usize) -> Result<()> {
                     state.status = AgentStatus::Transcribing;
                     let mut out = io::stdout().lock();
                     let tool_label = active_tools.last().map(|(_, t)| t.as_str()).unwrap_or("");
-                    emit_state(&mut out, &state, tool_label);
+                    emit_state(&mut out, &state, rt.router.active_config(), tool_label);
                 }
                 continue;
             }
@@ -764,7 +807,9 @@ pub fn run_engine(mut rt: VoiceRuntime, max_spoken_chars: usize) -> Result<()> {
                         match rt.router.switch_to(target) {
                             Ok(()) => {
                                 state.router = target;
+                                let cfg = rt.router.active_config().clone();
                                 state.model_label = rt.router.active_model_label();
+                                state.thinking_label = cfg.thinking_label.clone();
                                 let (used, size) = rt.router.active_usage();
                                 state.tokens_used = used;
                                 state.tokens_limit = size;
@@ -774,10 +819,85 @@ pub fn run_engine(mut rt: VoiceRuntime, max_spoken_chars: usize) -> Result<()> {
                                     format!("Switched router -> [{}]", target.label()),
                                 );
                                 emit_entry(&mut out, &state, state.entries.len() - 1);
+                                if !cfg.available_models.is_empty() || !cfg.model_id.is_empty() {
+                                    emit_config(&mut out, &cfg);
+                                }
                             }
                             Err(e) => {
                                 state.notice =
                                     Some(format!("Failed to start [{}]: {e}", target.label()));
+                            }
+                        }
+                    }
+                    dirty_state = true;
+                }
+                EngineCommand::SetModel { model_id } => {
+                    if turn_active {
+                        state.notice =
+                            Some("Cancel active turn before changing model".to_string());
+                    } else {
+                        match rt.router.set_model(&model_id) {
+                            Ok(()) => {
+                                pending_config_toast = true;
+                            }
+                            Err(e) => {
+                                state.notice = Some(format!("Failed to set model: {e}"));
+                            }
+                        }
+                    }
+                    dirty_state = true;
+                }
+                EngineCommand::SetThinking { level } => {
+                    if turn_active {
+                        state.notice =
+                            Some("Cancel active turn before changing thinking level".to_string());
+                    } else {
+                        match rt.router.set_thinking(&level) {
+                            Ok(()) => {
+                                pending_config_toast = true;
+                            }
+                            Err(e) => {
+                                state.notice = Some(format!("Failed to set thinking: {e}"));
+                            }
+                        }
+                    }
+                    dirty_state = true;
+                }
+                EngineCommand::CycleModel => {
+                    if turn_active {
+                        state.notice =
+                            Some("Cancel active turn before changing model".to_string());
+                    } else {
+                        match rt.router.cycle_model() {
+                            Ok(Some(_)) => {
+                                pending_config_toast = true;
+                            }
+                            Ok(None) => {
+                                state.notice = Some("No alternative models available".to_string());
+                            }
+                            Err(e) => {
+                                state.notice = Some(format!("Failed to cycle model: {e}"));
+                            }
+                        }
+                    }
+                    dirty_state = true;
+                }
+                EngineCommand::CycleThinking => {
+                    if turn_active {
+                        state.notice =
+                            Some("Cancel active turn before changing thinking level".to_string());
+                    } else {
+                        match rt.router.cycle_thinking() {
+                            Ok(Some(_)) => {
+                                pending_config_toast = true;
+                            }
+                            Ok(None) => {
+                                state.notice = Some(
+                                    "Current model uses fixed thinking configuration".to_string(),
+                                );
+                            }
+                            Err(e) => {
+                                state.notice = Some(format!("Failed to cycle thinking: {e}"));
                             }
                         }
                     }
@@ -1021,6 +1141,30 @@ pub fn run_engine(mut rt: VoiceRuntime, max_spoken_chars: usize) -> Result<()> {
                     emit_entry(&mut out, &state, state.entries.len() - 1);
                     dirty_state = true;
                 }
+                AcpEvent::ConfigUpdate(cfg) => {
+                    if source == state.router {
+                        if !cfg.model_label.is_empty() {
+                            state.model_label = cfg.model_label.clone();
+                        }
+                        state.thinking_label = cfg.thinking_label.clone();
+                        if pending_config_toast {
+                            pending_config_toast = false;
+                            state.notice = Some(if cfg.thinking_label.is_empty() {
+                                format!("[{}] {}", source.label(), state.model_label)
+                            } else {
+                                format!(
+                                    "[{}] {} · Thinking: {}",
+                                    source.label(),
+                                    state.model_label,
+                                    cfg.thinking_label
+                                )
+                            });
+                        }
+                        emit_config(&mut out, &cfg);
+                        dirty_state = true;
+                    }
+                    rt.router.record_config(source, cfg);
+                }
                 AcpEvent::TextDelta(delta) => {
                     if source == state.router {
                         state.append_assistant_delta(&delta);
@@ -1163,7 +1307,7 @@ pub fn run_engine(mut rt: VoiceRuntime, max_spoken_chars: usize) -> Result<()> {
 
         if dirty_state {
             let tool_label = active_tools.last().map(|(_, t)| t.as_str()).unwrap_or("");
-            emit_state(&mut out, &state, tool_label);
+            emit_state(&mut out, &state, rt.router.active_config(), tool_label);
         }
     }
 

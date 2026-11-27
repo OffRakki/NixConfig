@@ -78,6 +78,7 @@ pub struct AppState {
     pub rms: f32,
     pub session_title: String,
     pub model_label: String,
+    pub thinking_label: String,
     pub tokens_used: u64,
     pub tokens_limit: u64,
     pub entries: Vec<TranscriptEntry>,
@@ -104,6 +105,7 @@ impl AppState {
                 RouterBackend::Agy => "agy acp".to_string(),
                 RouterBackend::Pi => "pi rpc".to_string(),
             },
+            thinking_label: String::new(),
             tokens_used: 0,
             tokens_limit: 0,
             entries: Vec::new(),
@@ -225,6 +227,12 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         RouterBackend::Pi => Color::LightGreen,
     };
 
+    let model_display = if state.thinking_label.is_empty() {
+        state.model_label.clone()
+    } else {
+        format!("{} · ✦ {}", state.model_label, state.thinking_label)
+    };
+
     let line = Line::from(vec![
         Span::styled(
             format!(" {badge} "),
@@ -242,7 +250,7 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         Span::raw(" │ "),
         Span::styled(mode_tag, Style::default().fg(Color::Yellow)),
         Span::raw(" │ "),
-        Span::styled(&state.model_label, Style::default().fg(Color::Cyan)),
+        Span::styled(model_display, Style::default().fg(Color::Cyan)),
         Span::raw(" │ "),
         Span::styled(usage, Style::default().fg(Color::DarkGray)),
         Span::raw(" │ "),
@@ -376,7 +384,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     } else if state.typing {
         " Enter send · Esc normal mode · Ctrl+C quit "
     } else {
-        " Space PTT · m mute · v VAD/PTT · d duplex · r router(agy/pi) · s stop TTS · i type · Esc cancel · q quit "
+        " Space PTT · m mute · v VAD/PTT · d duplex · r router · o model · t/T thinking · s stop · i type · q quit "
     };
     let footer = Paragraph::new(hint)
         .style(Style::default().fg(Color::DarkGray))

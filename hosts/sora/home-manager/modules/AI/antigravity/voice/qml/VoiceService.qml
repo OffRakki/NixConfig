@@ -15,7 +15,12 @@ Singleton {
     property bool duplex: true
     property real rms: 0.0
     property string sessionTitle: "Antigravity Voice"
+    property string modelId: ""
     property string modelLabel: "agy acp"
+    property string thinkingId: ""
+    property string thinkingLabel: ""
+    property var availableModels: []
+    property var availableThinking: []
     property int tokensUsed: 0
     property int tokensLimit: 0
     property string activeTool: ""
@@ -28,6 +33,10 @@ Singleton {
     property bool drawerOpen: Quickshell.env("AGY_VOICE_START_EXPANDED") === "1"
     property bool typingFocused: false
 
+    property string pickerMode: ""
+    property string pickerFilter: ""
+    property int pickerSelected: 0
+
     property bool modalActive: false
     property string modalTitle: ""
     property string modalKind: ""
@@ -37,8 +46,9 @@ Singleton {
 
     property bool quitting: false
 
-    readonly property bool focusNeeded: modalActive || (drawerOpen && typingFocused)
+    readonly property bool focusNeeded: modalActive || pickerMode.length > 0 || (drawerOpen && typingFocused)
     readonly property bool busyOrSpeaking: status === "thinking" || status === "speaking" || status === "recording_ptt"
+    readonly property bool hasThinkingOptions: availableThinking && availableThinking.length > 0
 
     readonly property string statusLabel: {
         switch (status) {
@@ -60,9 +70,40 @@ Singleton {
         return duplex ? "VAD+DUPLEX" : "VAD"
     }
 
+    readonly property string thinkingBadge: {
+        switch (thinkingId) {
+        case "off": return "OFF"
+        case "minimal": return "MIN"
+        case "low": return "LOW"
+        case "medium": return "MED"
+        case "high": return "HIGH"
+        case "xhigh": return "XHIGH"
+        case "max": return "MAX"
+        default:
+            if (thinkingLabel.length > 0)
+                return thinkingLabel.toUpperCase()
+            return "—"
+        }
+    }
+
     readonly property string tokenBadge: {
         if (tokensLimit <= 0) return ""
         return Math.round(tokensUsed / 1000) + "k / " + Math.round(tokensLimit / 1000) + "k"
+    }
+
+    readonly property var pickerFilteredOptions: {
+        const list = pickerMode === "model"
+            ? (availableModels || [])
+            : (pickerMode === "thinking" ? (availableThinking || []) : [])
+        if (pickerMode !== "model" || pickerFilter.trim().length === 0)
+            return list
+        const needle = pickerFilter.trim().toLowerCase()
+        return list.filter(item => {
+            const lbl = (item.label || "").toLowerCase()
+            const id = (item.id || "").toLowerCase()
+            const grp = (item.group || "").toLowerCase()
+            return lbl.indexOf(needle) >= 0 || id.indexOf(needle) >= 0 || grp.indexOf(needle) >= 0
+        })
     }
 
     readonly property ListModel transcriptModel: ListModel {
@@ -117,7 +158,62 @@ Singleton {
     }
 
     function switchRouter(): void {
+        closePicker()
         sendCommand({ cmd: "switch_router" })
+    }
+
+    function togglePicker(mode: string): void {
+        if (pickerMode === mode) {
+            closePicker()
+            return
+        }
+        if (mode === "thinking" && !hasThinkingOptions) {
+            cycleThinking()
+            return
+        }
+        if (mode === "model" && (!availableModels || availableModels.length === 0)) {
+            cycleModel()
+            return
+        }
+        typingFocused = false
+        pickerFilter = ""
+        pickerMode = mode
+        const list = mode === "model" ? availableModels : availableThinking
+        const activeId = mode === "model" ? modelId : thinkingId
+        let idx = 0
+        for (let i = 0; i < list.length; i++) {
+            if (list[i].id === activeId) {
+                idx = i
+                break
+            }
+        }
+        pickerSelected = idx
+    }
+
+    function closePicker(): void {
+        pickerMode = ""
+        pickerFilter = ""
+        pickerSelected = 0
+    }
+
+    function selectModel(id: string): void {
+        closePicker()
+        if (id && id.length > 0)
+            sendCommand({ cmd: "set_model", model_id: id })
+    }
+
+    function selectThinking(level: string): void {
+        closePicker()
+        if (level && level.length > 0)
+            sendCommand({ cmd: "set_thinking", level: level })
+    }
+
+    function cycleModel(): void {
+        sendCommand({ cmd: "cycle_model" })
+    }
+
+    function cycleThinking(): void {
+        sendCommand({ cmd: "cycle_thinking" })
     }
 
     function pttToggle(): void {
@@ -180,11 +276,23 @@ Singleton {
             root.pttActive = !!msg.ptt_active
             root.duplex = !!msg.duplex
             root.sessionTitle = msg.session_title || "Antigravity Voice"
+            root.modelId = msg.model_id || root.modelId
             root.modelLabel = msg.model_label || ""
+            root.thinkingId = msg.thinking_id !== undefined ? msg.thinking_id : root.thinkingId
+            root.thinkingLabel = msg.thinking_label !== undefined ? msg.thinking_label : root.thinkingLabel
             root.tokensUsed = msg.tokens_used || 0
             root.tokensLimit = msg.tokens_limit || 0
             root.activeTool = msg.active_tool || ""
             root.notice = msg.notice || ""
+            break
+        case "config":
+            root.modelId = msg.model_id || ""
+            if (msg.model_label && msg.model_label.length > 0)
+                root.modelLabel = msg.model_label
+            root.availableModels = msg.models || []
+            root.thinkingId = msg.thinking_id || ""
+            root.thinkingLabel = msg.thinking_label || ""
+            root.availableThinking = msg.thinking_levels || []
             break
         case "rms":
             root.rms = msg.level || 0.0
@@ -212,6 +320,8 @@ Singleton {
             break
         }
         case "modal":
+            if (msg.active)
+                root.closePicker()
             root.modalActive = !!msg.active
             root.modalTitle = msg.title || ""
             root.modalKind = msg.kind || ""
