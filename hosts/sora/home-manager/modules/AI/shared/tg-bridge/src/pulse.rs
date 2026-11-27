@@ -602,6 +602,51 @@ impl PulseSignals {
             || self.ambient_context.is_some()
     }
 
+    /// Only pure ambient check-ins (when not manually forced) may opt out via `NOOP`.
+    /// Daily briefs, finance nudges, and real alerts always deliver.
+    pub fn allows_noop(&self, forced: bool) -> bool {
+        if forced {
+            return false;
+        }
+        self.ambient_context.is_some()
+            && self.newly_failed_units.is_empty()
+            && self.high_disk_mounts.is_empty()
+            && self.unhealthy_containers.is_empty()
+            && self.syncthing_conflicts.is_empty()
+            && self.upcoming_events.is_empty()
+            && self.daily_brief_snapshot.is_none()
+            && !self.finance_nudge
+    }
+
+    pub fn summary_tags(&self) -> String {
+        let mut tags = Vec::new();
+        if !self.newly_failed_units.is_empty() {
+            tags.push("systemd");
+        }
+        if !self.unhealthy_containers.is_empty() {
+            tags.push("containers");
+        }
+        if !self.syncthing_conflicts.is_empty() {
+            tags.push("syncthing");
+        }
+        if !self.high_disk_mounts.is_empty() {
+            tags.push("disk");
+        }
+        if !self.upcoming_events.is_empty() {
+            tags.push("calendar");
+        }
+        if self.daily_brief_snapshot.is_some() {
+            tags.push("brief");
+        }
+        if self.finance_nudge {
+            tags.push("finance");
+        }
+        if self.ambient_context.is_some() {
+            tags.push("ambient");
+        }
+        tags.join(",")
+    }
+
     pub fn build_prompt(&self, forced: bool) -> String {
         let mut sections = Vec::new();
         if !self.newly_failed_units.is_empty() {
@@ -648,9 +693,11 @@ impl PulseSignals {
         }
 
         let noop_rule = if forced {
-            "Lucky manually triggered /pulse now, so always reply with a crisp status summary (do not output NOOP)."
+            "Lucky manually triggered /pulse now, so always reply with a crisp status summary (do NOT output NOOP)."
+        } else if !self.allows_noop(false) {
+            "Always send a crisp, natural message summarizing these updates/alerts (do NOT output NOOP)."
         } else {
-            "If nothing here is genuinely worth interrupting Lucky for right now, reply with the exact single word NOOP and nothing else."
+            "This is your ambient check-in (already rate-limited to every ~6h). Lucky wants you to feel alive — pick one recent session, open Obsidian Inbox note, or loose thread and send a natural 1–3 line follow-up or check-in. Only reply with the exact single word NOOP if there is literally no useful context at all."
         };
 
         format!(
@@ -1078,5 +1125,28 @@ mod tests {
         let (name, val) = st.watches.toggle("disk").unwrap();
         assert_eq!(name, "disk");
         assert!(!val);
+    }
+
+    #[test]
+    fn allows_noop_only_for_unforced_ambient_only_signals() {
+        let ambient_only = PulseSignals {
+            ambient_context: Some("recent chats".into()),
+            ..Default::default()
+        };
+        assert!(ambient_only.allows_noop(false));
+        assert!(!ambient_only.allows_noop(true));
+        assert_eq!(ambient_only.summary_tags(), "ambient");
+
+        let daily_brief = PulseSignals {
+            daily_brief_snapshot: Some("Systemd: 0 failed".into()),
+            ..Default::default()
+        };
+        assert!(!daily_brief.allows_noop(false));
+        assert!(
+            daily_brief
+                .build_prompt(false)
+                .contains("do NOT output NOOP")
+        );
+        assert_eq!(daily_brief.summary_tags(), "brief");
     }
 }

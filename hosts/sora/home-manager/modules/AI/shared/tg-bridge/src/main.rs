@@ -1612,6 +1612,7 @@ async fn run_pulse_check(ctx: Arc<AppContext>, forced: bool) {
         return;
     }
 
+    let tags = signals.summary_tags();
     let prompt = signals.build_prompt(forced);
     let workdir = { ctx.state.lock().await.workdir.clone() };
     let (_cancel_tx, cancel_rx) = oneshot::channel();
@@ -1635,12 +1636,14 @@ async fn run_pulse_check(ctx: Arc<AppContext>, forced: bool) {
         Ok(outcome) => {
             let reply = outcome.response.trim();
             if reply.is_empty() || reply.eq_ignore_ascii_case("NOOP") {
+                eprintln!("tg-bridge: pulse [{tags}] -> NOOP (suppressed)");
                 return;
             }
+            eprintln!("tg-bridge: pulse [{tags}] -> sent ({} chars)", reply.len());
             send_proactive_ping(&ctx, reply, false).await;
         }
         Err(e) => {
-            eprintln!("tg-bridge: proactive pulse error: {e}");
+            eprintln!("tg-bridge: pulse [{tags}] error: {e}");
             if forced {
                 let _ = ctx
                     .tg
