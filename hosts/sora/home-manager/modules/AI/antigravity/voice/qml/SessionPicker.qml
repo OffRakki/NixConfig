@@ -9,11 +9,13 @@ Rectangle {
     readonly property var items: VoiceService.sessionPickerItems
     readonly property string currentId: VoiceService.activeSessionId
     readonly property int listHeight: Math.min(
-        Math.max(items.length, 1) * 42 + 12,
-        VoiceService.drawerOpen ? 236 : 310
+        sessionsList.contentHeight > 0
+            ? Math.ceil(sessionsList.contentHeight)
+            : Math.max(items.length, 1) * 42 + 20,
+        VoiceService.drawerOpen ? 280 : 340
     )
 
-    implicitHeight: headerRow.implicitHeight + searchBar.implicitHeight + listHeight + 34
+    implicitHeight: headerRow.implicitHeight + searchBar.implicitHeight + listHeight + 36
     color: ThemeService.withAlpha(ThemeService.panelAlt, 0.97)
     border.width: 1
     border.color: ThemeService.withAlpha(ThemeService.accent, 0.72)

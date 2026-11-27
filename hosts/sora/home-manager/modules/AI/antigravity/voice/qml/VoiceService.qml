@@ -134,7 +134,7 @@ Singleton {
             out.push({
                 kind: "new",
                 id: "__new__",
-                title: "+ New Voice Session",
+                title: "New Voice Session",
                 cwd: "",
                 updated_at: "",
                 favorite: false,
@@ -177,7 +177,7 @@ Singleton {
             out.push({
                 kind: "new",
                 id: "__new__",
-                title: "+ New Voice Session",
+                title: "New Voice Session",
                 cwd: "",
                 updated_at: "",
                 favorite: false,

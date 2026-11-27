@@ -64,7 +64,7 @@ ShellRoot {
         margins.bottom: 44
 
         implicitWidth: 820
-        implicitHeight: 760
+        implicitHeight: Math.min(screen ? screen.height - 64 : 880, 880)
 
         focusable: VoiceService.focusNeeded
         WlrLayershell.layer: WlrLayer.Overlay
