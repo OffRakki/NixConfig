@@ -14,7 +14,10 @@ in {
     ./tg-bridge.nix
   ];
 
-  services.tg-bridge.enable = true;
+  services.tg-bridge = {
+    enable = true;
+    dotsReleaseRepo = "hyprwm/Hyprland";
+  };
 
   home.packages = [
     tools.rea
