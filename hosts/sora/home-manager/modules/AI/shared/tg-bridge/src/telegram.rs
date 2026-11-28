@@ -24,6 +24,33 @@ pub struct Update {
     pub update_id: i64,
     pub message: Option<Message>,
     pub callback_query: Option<CallbackQuery>,
+    pub message_reaction: Option<MessageReaction>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MessageReaction {
+    pub chat: Chat,
+    pub user: Option<User>,
+    pub message_id: i64,
+    pub new_reaction: Vec<Reaction>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Reaction {
+    pub emoji: Option<String>,
+}
+
+#[derive(Debug)]
+struct Rejected(reqwest::StatusCode);
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Telegram rejected sendMessage ({})", self.0)
+    }
+}
+impl std::error::Error for Rejected {}
+
+pub fn definitely_rejected(error: &anyhow::Error) -> bool {
+    error.is::<Rejected>()
 }
 
 #[derive(Debug, Deserialize)]
@@ -48,6 +75,7 @@ pub struct Message {
     pub document: Option<Document>,
     pub video: Option<Video>,
     pub video_note: Option<VideoNote>,
+    pub reply_to_message: Option<Box<Message>>,
     pub sticker: Option<Sticker>,
 }
 
@@ -134,7 +162,7 @@ struct GetUpdatesReq {
     #[serde(skip_serializing_if = "Option::is_none")]
     offset: Option<i64>,
     timeout: u64,
-    allowed_updates: [&'static str; 2],
+    allowed_updates: [&'static str; 3],
 }
 
 #[derive(Serialize)]
@@ -178,7 +206,7 @@ impl TelegramClient {
         let req = GetUpdatesReq {
             offset,
             timeout: timeout_secs,
-            allowed_updates: ["message", "callback_query"],
+            allowed_updates: ["message", "callback_query", "message_reaction"],
         };
         let resp = self
             .http
@@ -403,14 +431,66 @@ impl TelegramClient {
             .await
     }
 
-    pub async fn send_markdown_with_keyboard(
+    pub async fn set_reaction(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        emoji: Option<&str>,
+    ) -> Result<()> {
+        let reaction: Vec<_> = emoji
+            .into_iter()
+            .map(|emoji| {
+                serde_json::json!({
+                    "type": "emoji", "emoji": emoji
+                })
+            })
+            .collect();
+        let response = self.http.post(self.endpoint("setMessageReaction"))
+            .timeout(Duration::from_secs(3))
+            .json(&serde_json::json!({"chat_id": chat_id, "message_id": message_id, "reaction": reaction}))
+            .send().await.map_err(|e| anyhow!("{}", sanitize_error(&e)))?;
+        let body: ApiResponse<bool> = response
+            .json()
+            .await
+            .map_err(|e| anyhow!("{}", sanitize_error(&e)))?;
+        if !body.ok {
+            return Err(anyhow!("Telegram rejected reaction"));
+        }
+        Ok(())
+    }
+
+    pub async fn send_dot(
         &self,
         chat_id: i64,
         text: &str,
+        silent: bool,
         keyboard: &InlineKeyboardMarkup,
-    ) -> Result<()> {
-        self.send_message_inner(chat_id, text, false, Some(keyboard), true)
-            .await
+        markdown: bool,
+    ) -> Result<i64> {
+        let mut sent = None;
+        if markdown {
+            let html = crate::format::markdown_to_telegram_html(text);
+            if html.len() <= 4096 {
+                match self
+                    .post_send_message(chat_id, &html, silent, Some("HTML"), Some(keyboard))
+                    .await
+                {
+                    Ok(id) => sent = Some(id),
+                    Err(e)
+                        if e.downcast_ref::<Rejected>()
+                            .is_some_and(|r| r.0.as_u16() == 400) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        let id = match sent {
+            Some(id) => id,
+            None => {
+                self.post_send_message(chat_id, text, silent, None, Some(keyboard))
+                    .await?
+            }
+        };
+        id.ok_or_else(|| anyhow!("Telegram accepted sendMessage without message ID"))
     }
 
     async fn send_message_inner(
@@ -428,13 +508,17 @@ impl TelegramClient {
             let markup = if idx == last_idx { keyboard } else { None };
             if as_markdown {
                 let html = crate::format::markdown_to_telegram_html(&chunk);
-                if html.chars().count() <= 4096
-                    && self
+                if html.chars().count() <= 4096 {
+                    match self
                         .post_send_message(chat_id, &html, silent, Some("HTML"), markup)
                         .await
-                        .is_ok()
-                {
-                    continue;
+                    {
+                        Ok(_) => continue,
+                        Err(e)
+                            if e.downcast_ref::<Rejected>()
+                                .is_some_and(|r| r.0.as_u16() == 400) => {}
+                        Err(e) => return Err(e),
+                    }
                 }
             }
             self.post_send_message(chat_id, &chunk, silent, None, markup)
@@ -472,15 +556,19 @@ impl TelegramClient {
             })?;
 
         let status = resp.status();
-        let body: ApiResponse<serde_json::Value> = resp
-            .json()
-            .await
-            .map_err(|e| anyhow!("telegram sendMessage decode failed ({status}): {e}"))?;
+        let body: ApiResponse<serde_json::Value> = resp.json().await.map_err(|e| {
+            anyhow!(
+                "telegram sendMessage decode failed ({status}): {}",
+                sanitize_error(&e)
+            )
+        })?;
 
         if !body.ok {
+            if status.is_client_error() {
+                return Err(Rejected(status).into());
+            }
             return Err(anyhow!(
-                "telegram sendMessage error ({status}): {}",
-                body.description.unwrap_or_else(|| "unknown error".into())
+                "telegram sendMessage failed ({status}); delivery unknown"
             ));
         }
         let msg_id = body

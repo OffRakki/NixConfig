@@ -56,6 +56,12 @@ in {
       description = "Path to the file containing the Telegram bot token.";
     };
 
+    dotsReleaseRepo = lib.mkOption {
+      type = lib.types.nullOr (lib.types.strMatching "[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+");
+      default = null;
+      description = "Public GitHub owner/repo for Ciel Dots to watch for new releases.";
+    };
+
     chatIdFile = lib.mkOption {
       type = lib.types.str;
       default = osConfig.sops.secrets.telegramChatId.path;
@@ -86,7 +92,7 @@ in {
         Environment = [
           "PATH=${blockedBins}/bin:${pkgs.sqlite}/bin:${config.home.profileDirectory}/bin:/run/current-system/sw/bin"
           "TG_BRIDGE=1"
-        ];
+        ] ++ lib.optional (cfg.dotsReleaseRepo != null) "TG_DOTS_RELEASE_REPO=${cfg.dotsReleaseRepo}";
         NoNewPrivileges = true;
         Restart = "on-failure";
         RestartSec = "5s";

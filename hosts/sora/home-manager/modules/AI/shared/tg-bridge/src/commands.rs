@@ -45,7 +45,7 @@ pub fn parse_command(text: &str) -> Option<Command> {
         "/trace" => Command::Trace(arg),
         "/resume" | "/sessions" | "/switch" => Command::Resume(arg),
         "/remind" | "/reminder" => Command::Remind(arg),
-        "/pulse" => Command::Pulse(arg),
+        "/dots" | "/pulse" => Command::Pulse(arg),
         "/bg" | "/background" => Command::Bg(arg),
         "/fav" | "/favorite" | "/star" => Command::Fav,
         "/new" => Command::New,
@@ -60,7 +60,7 @@ pub fn help_text() -> &'static str {
      /status - show backend, session, workdir, thinking, and state\n\
      /resume [query|#|id] - browse Agy/Pi/Favs tabs, search, or resume a session\n\
      /remind <30m|18:30|daily HH:MM|every ...|list|clear> [note] - set or manage reminders\n\
-     /pulse [on|off|status|now|every <dur>|toggle <watcher>] - tune proactive check-ins\n\
+     /dots [on|off|status|now|every <dur>|toggle <watcher>] - manage Ciel Dots\n\
      /bg <task> - run a read-only background research task without blocking chat\n\
      /fav - star or unstar the current active session\n\
      /thinking [default|off|minimal|low|medium|high|xhigh|max] - set reasoning effort\n\

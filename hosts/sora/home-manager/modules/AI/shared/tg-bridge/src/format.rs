@@ -69,7 +69,7 @@ pub fn markdown_to_telegram_html(md: &str) -> String {
                 let t = lines[i].trim_start();
                 if let Some(rest) = t.strip_prefix('>') {
                     let content = rest.strip_prefix(' ').unwrap_or(rest);
-                    quote_lines.push(render_inline(content));
+                    quote_lines.push(render_inline(content, true));
                     i += 1;
                 } else {
                     break;
@@ -87,10 +87,10 @@ pub fn markdown_to_telegram_html(md: &str) -> String {
         // ATX headings: # Title .. ###### Title
         if let Some(heading) = strip_atx_heading(trimmed) {
             out.push_str("<b>");
-            out.push_str(&render_inline(heading));
+            out.push_str(&render_inline(heading, false));
             out.push_str("</b>");
         } else {
-            out.push_str(&render_inline(lines[i]));
+            out.push_str(&render_inline(lines[i], true));
         }
 
         if i + 1 < lines.len() {
@@ -116,7 +116,7 @@ fn strip_atx_heading(trimmed: &str) -> Option<&str> {
     None
 }
 
-fn render_inline(line: &str) -> String {
+fn render_inline(line: &str, protect_filenames: bool) -> String {
     let bytes = line.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(line.len() + 16);
@@ -143,7 +143,7 @@ fn render_inline(line: &str) -> String {
                 out.push_str("<a href=\"");
                 out.push_str(&escape_html_attr(url));
                 out.push_str("\">");
-                out.push_str(&render_inline(label));
+                out.push_str(&escape_html(label));
                 out.push_str("</a>");
             } else if url.starts_with("file://") {
                 // Telegram rejects file:// URIs in <a href>; render as clean inline code.
@@ -163,7 +163,7 @@ fn render_inline(line: &str) -> String {
         {
             let inner = &line[i + 2..i + 2 + rel_end];
             out.push_str("<b>");
-            out.push_str(&render_inline(inner));
+            out.push_str(&render_inline(inner, false));
             out.push_str("</b>");
             i += 4 + rel_end;
             continue;
@@ -175,7 +175,7 @@ fn render_inline(line: &str) -> String {
         {
             let inner = &line[i + 2..i + 2 + rel_end];
             out.push_str("<s>");
-            out.push_str(&render_inline(inner));
+            out.push_str(&render_inline(inner, false));
             out.push_str("</s>");
             i += 4 + rel_end;
             continue;
@@ -191,7 +191,7 @@ fn render_inline(line: &str) -> String {
             let inner = &line[i + 1..i + 1 + rel_end];
             if !inner.ends_with(' ') {
                 out.push_str("<i>");
-                out.push_str(&render_inline(inner));
+                out.push_str(&render_inline(inner, false));
                 out.push_str("</i>");
                 i += 2 + rel_end;
                 continue;
@@ -209,11 +209,23 @@ fn render_inline(line: &str) -> String {
             let inner = &line[i + 1..i + 1 + rel_end];
             if !inner.ends_with(' ') {
                 out.push_str("<i>");
-                out.push_str(&render_inline(inner));
+                out.push_str(&render_inline(inner, false));
                 out.push_str("</i>");
                 i += 2 + rel_end;
                 continue;
             }
+        }
+
+        // Protect bare local filenames without rewriting URLs, email addresses or links.
+        if protect_filenames
+            && (i == 0 || line[..i].ends_with(char::is_whitespace))
+            && let Some(name) = bare_filename(&line[i..])
+        {
+            out.push_str("<code>");
+            out.push_str(name);
+            out.push_str("</code>");
+            i += name.len();
+            continue;
         }
 
         // Default: copy next UTF-8 char with HTML escaping.
@@ -223,6 +235,25 @@ fn render_inline(line: &str) -> String {
     }
 
     out
+}
+
+fn bare_filename(rest: &str) -> Option<&str> {
+    let token = rest.split_whitespace().next()?;
+    let name = token.trim_end_matches(['.', ',', ':', ';', '!', '?', ')']);
+    let (stem, ext) = name.rsplit_once('.')?;
+    if !stem.is_empty()
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        && matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "md" | "py" | "sh" | "zip" | "mov"
+        )
+    {
+        Some(name)
+    } else {
+        None
+    }
 }
 
 fn parse_md_link(line: &str, start: usize) -> Option<(&str, &str, usize)> {
@@ -379,6 +410,15 @@ mod tests {
         assert_eq!(
             html,
             "* item one with &lt;script&gt;\n* <s>strike</s> and <i>ital</i>"
+        );
+    }
+
+    #[test]
+    fn protects_bare_filenames_without_touching_links_or_email() {
+        let input = "notes.md, test.py run.sh pack.zip clip.mov **read.md** `one.py` https://example.com/run.sh admin@site.sh [read.md](https://example.com)";
+        assert_eq!(
+            markdown_to_telegram_html(input),
+            "<code>notes.md</code>, <code>test.py</code> <code>run.sh</code> <code>pack.zip</code> <code>clip.mov</code> <b>read.md</b> <code>one.py</code> https://example.com/run.sh admin@site.sh <a href=\"https://example.com\">read.md</a>"
         );
     }
 
